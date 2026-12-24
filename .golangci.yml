@@ -1,0 +1,36 @@
+version: "2"
+run:
+  go: "1.26"
+linters:
+  default: none
+  enable:
+    - ineffassign
+    - paralleltest
+    - staticcheck
+    - unused
+    - modernize
+  settings:
+    staticcheck:
+      checks:
+        - all
+        - -QF1008
+        - -ST1003
+        - -QF1001
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+formatters:
+  enable:
+    - gci
+    - gofumpt
+  settings:
+    gci:
+      sections:
+        - standard
+        - prefix(github.com/sagernet/)
+        - default
+      custom-order: true
+  exclusions:
+    generated: lax
