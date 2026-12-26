@@ -19,7 +19,6 @@ var (
 	ErrNotSupported             = E.New("operation not supported by management server")
 	ErrMissingAuth              = E.New("login required, but the management server provides no interactive login")
 	ErrNoPendingChallenge       = E.New("no pending authentication challenge")
-	ErrChallengeCanceled        = E.New("authentication challenge canceled")
 	ErrUnexpectedEnvelopeFormat = E.New("unexpected component network map envelope")
 )
 
@@ -49,7 +48,7 @@ func IsAuthError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if IsPermissionDenied(err) || errors.Is(err, ErrMissingAuth) || errors.Is(err, ErrChallengeCanceled) {
+	if IsPermissionDenied(err) || errors.Is(err, ErrMissingAuth) {
 		return true
 	}
 	s, ok := status.FromError(err)

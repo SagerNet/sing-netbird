@@ -4,15 +4,17 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"math/rand/v2"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-netbird/control"
 	"github.com/sagernet/sing-netbird/internal/auth"
 	"github.com/sagernet/sing-netbird/internal/identity"
+	"github.com/sagernet/sing-netbird/internal/posture"
+	"github.com/sagernet/sing-netbird/internal/underlay"
 	"github.com/sagernet/sing-netbird/key"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -54,7 +56,15 @@ type LastErrorChanged struct {
 
 type SessionExpired struct{}
 
+type RegistrationLost struct {
+	Err error
+}
+
 type AccessRevoked struct {
+	Err error
+}
+
+type LogoutCompleted struct {
 	Err error
 }
 
@@ -65,7 +75,9 @@ func (Registered) managementEvent()       {}
 func (MapUpdated) managementEvent()       {}
 func (LastErrorChanged) managementEvent() {}
 func (SessionExpired) managementEvent()   {}
+func (RegistrationLost) managementEvent() {}
 func (AccessRevoked) managementEvent()    {}
+func (LogoutCompleted) managementEvent()  {}
 
 type SessionOptions struct {
 	ManagementURL  string
@@ -78,11 +90,10 @@ type SessionOptions struct {
 	TLSConfig      *tls.Config
 	Logger         logger.ContextLogger
 	MaxRecvMsgSize int
+	Host           underlay.Host
 }
 
 type Session struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
 	options  SessionOptions
 	profile  *identity.Profile
 	setupKey string
@@ -91,14 +102,16 @@ type Session struct {
 	clientAccess sync.RWMutex
 	client       *Client
 
-	registered *Registered
-	loginOp    operation
-	syncOp     operation
+	registration    *Registered
+	interactiveOnly bool
+	loginOp         operation
+	syncOp          operation
+	logoutOp        operation
 
 	metaAccess  sync.Mutex
 	meta        control.SystemMeta
-	metaChanges chan struct{}
-	streaming   atomic.Bool
+	metaChanged chan struct{}
+	posture     *posture.Collector
 	wake        chan struct{}
 }
 
@@ -123,19 +136,26 @@ func NewSession(ctx context.Context, options SessionOptions) (*Session, error) {
 		return nil, err
 	}
 
-	sessionCtx, sessionCancel := context.WithCancel(ctx)
-	return &Session{
-		ctx:         sessionCtx,
-		cancel:      sessionCancel,
+	session := &Session{
 		options:     options,
 		profile:     profile,
 		setupKey:    setupKey,
 		events:      make(chan Event),
 		client:      client,
 		meta:        options.SystemMeta,
-		metaChanges: make(chan struct{}, 1),
+		metaChanged: make(chan struct{}, 1),
 		wake:        make(chan struct{}, 1),
-	}, nil
+	}
+	postureOptions := posture.Options{
+		Logger:    options.Logger,
+		PublicKey: func() key.Public { return session.Client().PublicKey() },
+		Host:      options.Host,
+	}
+	if options.TLSConfig != nil {
+		postureOptions.Time = options.TLSConfig.Time
+	}
+	session.posture = posture.NewCollector(postureOptions)
+	return session, nil
 }
 
 func newClientFromProfile(profile *identity.Profile, options SessionOptions) (*Client, error) {
@@ -169,16 +189,21 @@ func (s *Session) Events() <-chan Event {
 	return s.events
 }
 
-func (s *Session) Login() {
-	s.loginOp.stop()
-	s.syncOp.stop()
-	registered := s.registered
-	s.loginOp.start(s.ctx, func(ctx context.Context) {
-		if registered != nil {
-			sendEvent(ctx, s.events, *registered)
-			return
-		}
-		s.runLogin(ctx)
+func (s *Session) Registration() *Registered {
+	return s.registration
+}
+
+func (s *Session) Login(ctx context.Context) {
+	if s.loginOp.running() {
+		s.retryNow()
+		return
+	}
+	var setupKey string
+	if !s.interactiveOnly {
+		setupKey = s.setupKey
+	}
+	s.loginOp.start(ctx, func(ctx context.Context) {
+		s.runLogin(ctx, setupKey)
 	})
 }
 
@@ -189,67 +214,88 @@ func (s *Session) Apply(event Event) {
 		if err := s.profile.SetRegistered(update.Email); err != nil {
 			s.options.Logger.Error(E.Cause(err, "save NetBird profile"))
 		}
-		s.registered = &update
-	case SessionExpired:
+		s.registration = &update
+	case LoginFailed:
+		s.loginOp.stop()
+	case SessionExpired, RegistrationLost:
 		s.syncOp.stop()
-		s.registered = nil
+		s.registration = nil
 	case AccessRevoked:
 		s.syncOp.stop()
-		s.registered = nil
-		s.setupKey = ""
+		s.registration = nil
+		s.interactiveOnly = true
+	case LogoutCompleted:
+		s.logoutOp.stop()
 	}
 }
 
-func (s *Session) Watch() {
+func (s *Session) Watch(ctx context.Context) {
 	s.syncOp.stop()
-	var initialServers *control.ServerConfig
-	if s.registered != nil {
-		initialServers = s.registered.Servers
-	}
-	s.syncOp.start(s.ctx, func(ctx context.Context) {
+	initialServers := s.registration.Servers
+	s.syncOp.start(ctx, func(ctx context.Context) {
 		s.subscribe(ctx, initialServers)
 	})
 }
 
 func (s *Session) SetSystemMeta(meta control.SystemMeta) {
 	s.metaAccess.Lock()
-	changed := s.meta != meta
 	s.meta = meta
 	s.metaAccess.Unlock()
-	if changed && s.streaming.Load() {
-		select {
-		case s.metaChanges <- struct{}{}:
-		default:
-		}
+	s.RefreshSystemMeta()
+}
+
+func (s *Session) RefreshSystemMeta() {
+	select {
+	case s.metaChanged <- struct{}{}:
+	default:
 	}
 }
 
-func (s *Session) Suspend(keepLogin bool) {
-	if !keepLogin {
-		s.loginOp.stop()
-	}
+func (s *Session) setChecks(checks control.Checks) {
+	s.posture.SetChecks(checks)
+	s.RefreshSystemMeta()
+}
+
+func (s *Session) Suspend() {
+	s.loginOp.stop()
 	s.syncOp.stop()
+	s.logoutOp.stop()
+	s.Client().dialer.Reset()
 }
 
 func (s *Session) Reconnect() {
 	s.Client().Reconnect()
+	s.retryNow()
+}
+
+func (s *Session) retryNow() {
 	select {
 	case s.wake <- struct{}{}:
 	default:
 	}
 }
 
-func (s *Session) Logout(ctx context.Context) (bool, error) {
-	if s.profile.Registered() {
-		if err := s.Client().Logout(ctx); err != nil && !IsPermissionDenied(err) {
-			return false, err
-		}
-	}
+func (s *Session) Logout(ctx context.Context) {
 	s.loginOp.stop()
 	s.syncOp.stop()
-	s.registered = nil
-	s.setupKey = ""
+	client := s.Client()
+	registered := s.profile.Registered()
+	s.logoutOp.start(ctx, func(ctx context.Context) {
+		var err error
+		if registered {
+			err = client.Logout(ctx)
+			if IsPermissionDenied(err) || status.Code(err) == codes.NotFound {
+				err = nil
+			}
+		}
+		sendEvent(ctx, s.events, LogoutCompleted{Err: err})
+	})
+}
 
+func (s *Session) Reset() error {
+	s.registration = nil
+	s.interactiveOnly = true
+	s.setChecks(control.Checks{})
 	profileErr := s.profile.Logout()
 	nextClient, clientErr := newClientFromProfile(s.profile, s.options)
 	if clientErr == nil {
@@ -259,20 +305,20 @@ func (s *Session) Logout(ctx context.Context) (bool, error) {
 		s.clientAccess.Unlock()
 		_ = oldClient.Close()
 	}
-	return true, E.Errors(profileErr, clientErr)
+	return E.Errors(profileErr, clientErr)
 }
 
 func (s *Session) Close() error {
-	s.cancel()
-	s.loginOp.stop()
-	s.syncOp.stop()
+	s.Suspend()
 	return s.Client().Close()
 }
 
-func (s *Session) currentMeta() control.SystemMeta {
+func (s *Session) currentMeta(ctx context.Context) control.SystemMeta {
 	s.metaAccess.Lock()
-	defer s.metaAccess.Unlock()
-	return s.meta
+	meta := s.meta
+	s.metaAccess.Unlock()
+	meta.Posture = s.posture.Collect(ctx)
+	return meta
 }
 
 type loginStep uint8
@@ -284,7 +330,7 @@ const (
 	loginInteractive
 )
 
-func (s *Session) runLogin(ctx context.Context) {
+func (s *Session) runLogin(ctx context.Context, setupKey string) {
 	log := s.options.Logger
 	challengeID := auth.NewChallengeID()
 	var (
@@ -301,9 +347,9 @@ func (s *Session) runLogin(ctx context.Context) {
 		)
 		switch step {
 		case loginWithKeys:
-			result, err = client.Login(ctx, s.currentMeta(), s.options.DNSLabels)
+			result, err = client.Login(ctx, s.currentMeta(ctx), s.options.DNSLabels)
 			if IsPermissionDenied(err) {
-				if s.setupKey != "" && !IsPeerLoginExpired(err) {
+				if setupKey != "" && !IsPeerLoginExpired(err) {
 					step = loginWithSetupKey
 				} else {
 					step = loginInteractive
@@ -311,16 +357,15 @@ func (s *Session) runLogin(ctx context.Context) {
 				continue
 			}
 		case loginWithSetupKey:
-			result, err = client.Register(ctx, s.setupKey, "", s.currentMeta(), s.options.DNSLabels)
+			result, err = client.Register(ctx, setupKey, "", s.currentMeta(ctx), s.options.DNSLabels)
 			if IsPermissionDenied(err) {
 				log.WarnContext(ctx, E.Cause(err, "register with setup key"))
-				s.setupKey = ""
 				rejection = err
 				step = loginInteractive
 				continue
 			}
 		case loginWithToken:
-			result, err = client.Register(ctx, "", tokenInfo.Token(), s.currentMeta(), s.options.DNSLabels)
+			result, err = client.Register(ctx, "", tokenInfo.Token(), s.currentMeta(ctx), s.options.DNSLabels)
 			if IsPermissionDenied(err) {
 				log.WarnContext(ctx, E.Cause(err, "register with interactive login"))
 				rejection = err
@@ -339,6 +384,7 @@ func (s *Session) runLogin(ctx context.Context) {
 			}
 		}
 		if err == nil {
+			s.setChecks(result.Checks)
 			sendEvent(ctx, s.events, Registered{
 				PrivateKey: s.profile.PrivateKey(),
 				AuthKey:    s.profile.AuthKey(),
@@ -372,7 +418,7 @@ func (s *Session) subscribe(ctx context.Context, initialServers *control.ServerC
 		s.pollSync(ctx, initialServers)
 	})
 	workers.Go(func() {
-		s.advertiseMeta(ctx)
+		s.posture.ProveCertificates(ctx, s.RefreshSystemMeta)
 	})
 	<-ctx.Done()
 	cancel()
@@ -385,6 +431,7 @@ func (s *Session) pollSync(ctx context.Context, initialServers *control.ServerCo
 		retry       backoff
 		established bool
 		failed      bool
+		ended       bool
 		lastSerial  uint64
 		hasMap      bool
 		lastMap     *control.NetworkMap
@@ -394,7 +441,10 @@ func (s *Session) pollSync(ctx context.Context, initialServers *control.ServerCo
 	for ctx.Err() == nil {
 		first := true
 		client := s.Client()
-		err := client.Sync(ctx, s.currentMeta(), func(update *control.NetworkMap) error {
+		meta := s.currentMeta(ctx)
+		advertiseCtx, stopAdvertise := context.WithCancel(ctx)
+		var advertiser sync.WaitGroup
+		err := client.Sync(ctx, meta, func(update *control.NetworkMap) error {
 			if first {
 				if established {
 					log.DebugContext(ctx, "management sync stream resumed")
@@ -403,8 +453,11 @@ func (s *Session) pollSync(ctx context.Context, initialServers *control.ServerCo
 					established = true
 				}
 				retry = 0
-				s.streaming.Store(true)
+				ended = false
 				first = false
+				advertiser.Go(func() {
+					s.advertiseMeta(advertiseCtx, client, meta)
+				})
 				if failed {
 					failed = false
 					if !sendEvent(ctx, s.events, LastErrorChanged{}) {
@@ -413,6 +466,9 @@ func (s *Session) pollSync(ctx context.Context, initialServers *control.ServerCo
 				}
 			}
 
+			if update.Checks != nil {
+				s.setChecks(*update.Checks)
+			}
 			if update.Servers != nil {
 				lastServers = mergeServerConfig(lastServers, update.Servers)
 			}
@@ -427,7 +483,8 @@ func (s *Session) pollSync(ctx context.Context, initialServers *control.ServerCo
 			}
 			return nil
 		})
-		s.streaming.Store(false)
+		stopAdvertise()
+		advertiser.Wait()
 		if ctx.Err() != nil {
 			return
 		}
@@ -436,8 +493,16 @@ func (s *Session) pollSync(ctx context.Context, initialServers *control.ServerCo
 			return
 		}
 		if IsPermissionDenied(err) {
-			sendEvent(ctx, s.events, AccessRevoked{Err: err})
+			if ended {
+				sendEvent(ctx, s.events, AccessRevoked{Err: err})
+			} else {
+				sendEvent(ctx, s.events, RegistrationLost{Err: err})
+			}
 			return
+		}
+		// Management ends a stream without an error only when it disconnects the peer on purpose.
+		if errors.Is(err, io.EOF) {
+			ended = true
 		}
 		if !first {
 			log.DebugContext(ctx, E.Cause(err, "management sync stream interrupted"))
@@ -537,36 +602,61 @@ func mergeServerConfig(base, update *control.ServerConfig) *control.ServerConfig
 	return &merged
 }
 
-func (s *Session) advertiseMeta(ctx context.Context) {
+func (s *Session) advertiseMeta(ctx context.Context, client *Client, delivered control.SystemMeta) {
 	log := s.options.Logger
+	var retry backoff
 	for {
+		meta := s.currentMeta(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if !sameMeta(delivered, meta) {
+			err := client.SyncMeta(ctx, meta)
+			if ctx.Err() != nil {
+				return
+			}
+			if err == nil {
+				log.DebugContext(ctx, "updated peer metadata")
+				delivered = meta
+				retry = 0
+			} else if !IsAuthError(err) {
+				if retry == 0 {
+					log.WarnContext(ctx, E.Cause(err, "sync peer metadata"))
+				}
+				if !retry.wait(ctx, nil, log, "sync peer metadata", err) {
+					return
+				}
+				continue
+			}
+		}
+		var recheck <-chan time.Time
+		if s.posture.ChecksProcesses() {
+			recheck = time.After(posture.CheckInterval)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-s.metaChanges:
-		}
-		var retry backoff
-		for ctx.Err() == nil {
-			err := s.Client().SyncMeta(ctx, s.currentMeta())
-			if err == nil {
-				break
-			}
-			if ctx.Err() != nil || IsAuthError(err) {
-				break
-			}
-			if retry == 0 {
-				log.WarnContext(ctx, E.Cause(err, "sync peer metadata"))
-			}
-			if !retry.wait(ctx, nil, log, "sync peer metadata", err) {
-				return
-			}
+		case <-s.metaChanged:
+		case <-recheck:
 		}
 	}
+}
+
+func sameMeta(delivered control.SystemMeta, current control.SystemMeta) bool {
+	if !posture.Equal(delivered.Posture, current.Posture) {
+		return false
+	}
+	delivered.Posture, current.Posture = nil, nil
+	return delivered == current
 }
 
 type operation struct {
 	cancel context.CancelFunc
 	worker sync.WaitGroup
+}
+
+func (o *operation) running() bool {
+	return o.cancel != nil
 }
 
 func (o *operation) start(ctx context.Context, run func(context.Context)) {

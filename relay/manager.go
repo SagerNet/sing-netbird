@@ -39,6 +39,7 @@ type ManagerOptions struct {
 	Logger             logger.ContextLogger
 	Dialer             N.Dialer
 	TLSConfig          *tls.Config
+	Direct             bool
 	PeerKey            key.Public
 	AuthKey            key.AuthPrivate
 	ServerURLs         []string
@@ -73,7 +74,6 @@ type Manager struct {
 	fallback   *transportFallback
 
 	stateMu sync.Mutex
-	running bool
 	closed  bool
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -107,9 +107,6 @@ func NewManager(options ManagerOptions) (*Manager, error) {
 	}
 	if options.Dialer == nil {
 		options.Dialer = N.SystemDialer
-	}
-	if options.MTU == 0 {
-		options.MTU = control.DefaultMTU
 	}
 	if options.ConnectTimeout <= 0 {
 		options.ConnectTimeout = defaultConnectTimeout
@@ -172,41 +169,29 @@ func (m *Manager) Start() error {
 		m.stateMu.Unlock()
 		return E.New("relay manager is closed")
 	}
-	if m.running {
+	if m.cancel != nil {
 		m.stateMu.Unlock()
 		return E.New("relay manager already started")
 	}
-	m.running = true
 	m.ctx, m.cancel = context.WithCancel(m.options.Context)
+	m.wg.Add(1)
 	m.stateMu.Unlock()
+	defer m.wg.Done()
 
-	var (
-		initial *session
-		err     error
-	)
-	initialFailed := false
-	if len(m.ServerURLs()) > 0 {
-		initial, err = m.pickHome(m.ctx)
+	var initial *session
+	var err error
+	if urls := m.ServerURLs(); len(urls) > 0 {
+		initial, err = m.pickHome(urls)
 		if err != nil {
 			m.setLastError(err)
-			initialFailed = true
 		} else if !m.adoptHome(initial) {
 			_ = initial.Close(true)
 			initial.wait(context.Background())
 			return E.New("relay manager is closed")
-		} else {
-			m.setLastError(nil)
 		}
 	}
-
-	if !m.goTracked(func() { m.superviseHome(initial, initialFailed) }) {
-		if initial != nil {
-			_ = initial.Close(true)
-			initial.wait(context.Background())
-		}
-		return E.New("relay manager is closed")
-	}
-	m.goTracked(m.cleanupLoop)
+	m.wg.Go(func() { m.superviseHome(initial, err != nil) })
+	m.wg.Go(m.cleanupLoop)
 	return err
 }
 
@@ -435,6 +420,7 @@ func (m *Manager) newClient(serverURL string, serverIP netip.Addr) (*Client, err
 		Logger:           m.options.Logger,
 		Dialer:           m.options.Dialer,
 		TLSConfig:        m.options.TLSConfig,
+		Direct:           m.options.Direct,
 		PeerKey:          m.options.PeerKey,
 		AuthKey:          m.options.AuthKey,
 		Credentials:      m.tokenStore,
@@ -461,14 +447,9 @@ type pickResult struct {
 	err     error
 }
 
-func (m *Manager) pickHome(parentCtx context.Context) (*session, error) {
-	urls := m.ServerURLs()
-	if len(urls) == 0 {
-		return nil, ErrNoRelayServer
-	}
-
-	pickCtx, cancelPick := context.WithTimeout(parentCtx, m.options.ConnectTimeout)
-	raceCtx, cancelRace := context.WithCancel(pickCtx)
+func (m *Manager) pickHome(urls []string) (*session, error) {
+	pickCtx, cancel := context.WithTimeout(m.ctx, m.options.ConnectTimeout)
+	defer cancel()
 
 	results := make(chan pickResult, len(urls))
 	sem := make(chan struct{}, maxConcurrentPickers)
@@ -477,8 +458,8 @@ func (m *Manager) pickHome(parentCtx context.Context) (*session, error) {
 		go func() {
 			select {
 			case sem <- struct{}{}:
-			case <-raceCtx.Done():
-				results <- pickResult{url: serverURL, err: raceCtx.Err()}
+			case <-pickCtx.Done():
+				results <- pickResult{url: serverURL, err: pickCtx.Err()}
 				return
 			}
 			defer func() { <-sem }()
@@ -488,13 +469,22 @@ func (m *Manager) pickHome(parentCtx context.Context) (*session, error) {
 				results <- pickResult{url: serverURL, err: err}
 				return
 			}
-			s, err := c.connectSession(raceCtx, m.ctx)
+			s, err := c.connectSession(pickCtx, m.ctx)
 			results <- pickResult{url: serverURL, session: s, err: err}
 		}()
 	}
 
-	var errs []error
 	remaining := len(urls)
+	drain := func() {
+		for range remaining {
+			extra := <-results
+			if extra.session != nil {
+				_ = extra.session.Close(true)
+				extra.session.wait(context.Background())
+			}
+		}
+	}
+	var errs []error
 	for remaining > 0 {
 		select {
 		case res := <-results:
@@ -505,37 +495,15 @@ func (m *Manager) pickHome(parentCtx context.Context) (*session, error) {
 				}
 				continue
 			}
-			cancelRace()
-			cancelPick()
 			if remaining > 0 {
-				m.goTracked(func() {
-					for range remaining {
-						extra := <-results
-						if extra.session != nil {
-							_ = extra.session.Close(true)
-							extra.session.wait(context.Background())
-						}
-					}
-				})
+				m.wg.Go(drain)
 			}
 			return res.session, nil
 		case <-pickCtx.Done():
-			cancelRace()
-			cancelPick()
-			m.goTracked(func() {
-				for range remaining {
-					extra := <-results
-					if extra.session != nil {
-						_ = extra.session.Close(true)
-						extra.session.wait(context.Background())
-					}
-				}
-			})
+			m.wg.Go(drain)
 			return nil, E.Cause(pickCtx.Err(), "pick relay server")
 		}
 	}
-	cancelRace()
-	cancelPick()
 	if len(errs) == 0 {
 		return nil, ErrNoRelayServer
 	}
@@ -597,7 +565,8 @@ func (m *Manager) reconnectHome(prevClient *Client, waitFirst bool) *session {
 		if m.ctx.Err() != nil {
 			return nil
 		}
-		if len(m.ServerURLs()) == 0 {
+		urls := m.ServerURLs()
+		if len(urls) == 0 {
 			select {
 			case <-m.wakeup:
 				delay = initialReconnectDelay
@@ -606,7 +575,7 @@ func (m *Manager) reconnectHome(prevClient *Client, waitFirst bool) *session {
 				return nil
 			}
 		}
-		s, err := m.pickHome(m.ctx)
+		s, err := m.pickHome(urls)
 		if err == nil {
 			m.setLastError(nil)
 			return s
@@ -729,9 +698,7 @@ func (m *Manager) dialForeignTrack(serverAddress string, serverIP netip.Addr, tr
 		m.failForeignTrack(serverAddress, track, err)
 		return
 	}
-	dialCtx, cancel := context.WithTimeout(m.ctx, m.options.ConnectTimeout)
-	s, err := c.connectSession(dialCtx, m.ctx)
-	cancel()
+	s, err := c.connectSession(m.ctx, m.ctx)
 	if err != nil {
 		m.failForeignTrack(serverAddress, track, err)
 		return

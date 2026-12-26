@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/sagernet/sing-netbird/control"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -222,9 +221,9 @@ func (f *PKCEFlow) WaitToken(ctx context.Context, _ control.AuthFlowInfo) (Token
 			}
 			tokenInfo, err := f.handleCallback(ctx, query)
 			if err != nil {
-				callback.respond(http.StatusBadRequest, "Login failed: "+err.Error())
+				callback.respond(http.StatusBadRequest, "Authorization failed: "+err.Error())
 			} else {
-				callback.respond(http.StatusOK, "Login completed. You can close this page.")
+				callback.respond(http.StatusOK, "Authorization received. You can close this page.")
 			}
 			return tokenInfo, err
 		}
@@ -275,36 +274,14 @@ func (f *PKCEFlow) exchangeCode(ctx context.Context, code string) (TokenInfo, er
 		return TokenInfo{}, E.New("token exchange returned status ", resp.StatusCode, ": ", strings.TrimSpace(string(body)))
 	}
 
-	var wire struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		IDToken      string `json:"id_token"`
-		TokenType    string `json:"token_type"`
-		ExpiresIn    int    `json:"expires_in"`
-	}
+	var wire tokenResponse
 	if err := json.Unmarshal(body, &wire); err != nil {
 		return TokenInfo{}, E.Cause(err, "decode token exchange response")
 	}
 
-	tokenInfo := TokenInfo{
-		AccessToken:  wire.AccessToken,
-		RefreshToken: wire.RefreshToken,
-		IDToken:      wire.IDToken,
-		TokenType:    wire.TokenType,
-		ExpiresIn:    time.Duration(wire.ExpiresIn) * time.Second,
-		UseIDToken:   f.config.UseIDToken,
-	}
-	audience := cmp.Or(f.config.Audience, f.config.ClientID)
-	if err := ValidateTokenAudience(tokenInfo.Token(), audience); err != nil {
+	tokenInfo, err := wire.validate(cmp.Or(f.config.Audience, f.config.ClientID), f.config.UseIDToken)
+	if err != nil {
 		return TokenInfo{}, E.Cause(err, "validate PKCE token")
-	}
-	if tokenInfo.IDToken != "" {
-		if email, fromEmail, err := ParseEmailFromIDToken(tokenInfo.IDToken); err == nil {
-			tokenInfo.Email = email
-			if fromEmail {
-				tokenInfo.EmailClaim = email
-			}
-		}
 	}
 	return tokenInfo, nil
 }

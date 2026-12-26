@@ -9,6 +9,8 @@ import (
 	"github.com/sagernet/sing-netbird/control"
 	"github.com/sagernet/sing-netbird/internal/auth"
 	E "github.com/sagernet/sing/common/exceptions"
+
+	"google.golang.org/grpc/status"
 )
 
 type DeviceLogin uint8
@@ -35,10 +37,6 @@ type Challenge struct {
 	login *interactiveLogin
 }
 
-func (c *Challenge) Cancel() {
-	c.login.cancel(ErrChallengeCanceled)
-}
-
 func (c *Challenge) RequestDeviceCode(ctx context.Context) error {
 	result := make(chan error, 1)
 	select {
@@ -63,7 +61,6 @@ type interactiveLogin struct {
 	client         *Client
 	options        auth.FlowOptions
 	ctx            context.Context
-	cancel         context.CancelCauseFunc
 	deviceRequests chan chan<- error
 	automatic      chan struct{}
 	updates        chan func(*interactiveState)
@@ -80,11 +77,17 @@ type interactiveState struct {
 	token       *auth.TokenInfo
 }
 
+type grpcStatusError interface {
+	error
+	GRPCStatus() *status.Status
+}
+
 func (s *interactiveState) supportsDeviceCode() bool {
 	return s.deviceKnown && !IsNotSupported(s.deviceErr)
 }
 
 func (s *Session) authenticateInteractive(ctx context.Context, challengeID string, rejection error) (auth.TokenInfo, error) {
+	loginCtx, cancel := context.WithCancel(ctx)
 	login := &interactiveLogin{
 		session: s,
 		client:  s.Client(),
@@ -94,11 +97,11 @@ func (s *Session) authenticateInteractive(ctx context.Context, challengeID strin
 			Logger:    s.options.Logger,
 			LoginHint: s.profile.Email(),
 		},
+		ctx:            loginCtx,
 		deviceRequests: make(chan chan<- error),
 		automatic:      make(chan struct{}),
 		updates:        make(chan func(*interactiveState)),
 	}
-	login.ctx, login.cancel = context.WithCancelCause(ctx)
 	automatic := s.options.DeviceLogin == DeviceLoginAutomatic
 	if automatic {
 		close(login.automatic)
@@ -112,16 +115,23 @@ func (s *Session) authenticateInteractive(ctx context.Context, challengeID strin
 	workers.Go(login.runLocal)
 	workers.Go(login.runDevice)
 	defer func() {
-		login.cancel(nil)
+		cancel()
 		workers.Wait()
 		if published != nil {
 			sendEvent(ctx, s.events, LoginAnswered{})
 		}
 	}()
 	for {
+		var activeCodeRequests <-chan chan<- error
+		if state.deviceCode != nil {
+			activeCodeRequests = login.deviceRequests
+		}
 		select {
-		case <-login.ctx.Done():
-			return auth.TokenInfo{}, context.Cause(login.ctx)
+		case <-ctx.Done():
+			return auth.TokenInfo{}, ctx.Err()
+		case result := <-activeCodeRequests:
+			result <- nil
+			continue
 		case update := <-login.updates:
 			update(&state)
 		}
@@ -159,14 +169,16 @@ func (s *Session) authenticateInteractive(ctx context.Context, challengeID strin
 			DeviceCode:         state.deviceCode,
 			login:              login,
 		}
-		if state.rejection != nil {
+		if serverError, ok := errors.AsType[grpcStatusError](state.rejection); ok {
+			challenge.Error = serverError.GRPCStatus().Message()
+		} else if state.rejection != nil {
 			challenge.Error = state.rejection.Error()
 		}
 		if published != nil && *published == *challenge {
 			continue
 		}
-		if !sendEvent(login.ctx, s.events, LoginRequired{Challenge: challenge}) {
-			return auth.TokenInfo{}, context.Cause(login.ctx)
+		if !sendEvent(ctx, s.events, LoginRequired{Challenge: challenge}) {
+			return auth.TokenInfo{}, ctx.Err()
 		}
 		published = challenge
 	}
@@ -193,17 +205,17 @@ func (l *interactiveLogin) runLocal() {
 	}
 	defer flow.Close()
 	var (
-		waited          bool
 		rejection       error
 		promptedAccount bool
 		retry           backoff
 	)
 	for {
 		info, err := flow.RequestAuthInfo(l.ctx)
+		previous, prompted := rejection, promptedAccount
 		if !l.update(func(state *interactiveState) {
 			state.localKnown, state.localURL, state.localErr = true, info.VerificationURIComplete, err
-			if waited {
-				state.rejection = rejection
+			if previous != nil || prompted {
+				state.rejection = previous
 			}
 		}) {
 			return
@@ -218,22 +230,20 @@ func (l *interactiveLogin) runLocal() {
 			continue
 		}
 		retry = 0
-		tokenInfo, err := flow.WaitToken(l.ctx, info)
-		waited, rejection = true, nil
+		tokenInfo, waitErr := flow.WaitToken(l.ctx, info)
 		switch {
 		case l.ctx.Err() != nil:
 			return
-		case err != nil:
-			log.WarnContext(l.ctx, E.Cause(err, "login on this device"))
-			rejection = err
-			promptedAccount = false
+		case waitErr != nil:
+			log.WarnContext(l.ctx, E.Cause(waitErr, "login on this device"))
+			rejection, promptedAccount = waitErr, false
 		case promptedAccount || tokenInfo.MatchesAccount(l.options.LoginHint):
 			l.update(func(state *interactiveState) { state.token = &tokenInfo })
 			return
 		default:
 			log.InfoContext(l.ctx, "authenticated account does not match profile hint, retrying with account prompt")
 			flow.ForceAccountPrompt()
-			promptedAccount = true
+			rejection, promptedAccount = nil, true
 		}
 	}
 }
@@ -249,8 +259,9 @@ func (l *interactiveLogin) runDevice() {
 	if err != nil {
 		log.DebugContext(l.ctx, E.Cause(err, "login on another device unavailable"))
 	}
+	initialErr := err
 	if !l.update(func(state *interactiveState) {
-		state.deviceKnown, state.deviceErr = true, err
+		state.deviceKnown, state.deviceErr = true, initialErr
 	}) {
 		return
 	}
@@ -279,8 +290,9 @@ func (l *interactiveLogin) runDevice() {
 			info, err = flow.RequestAuthInfo(l.ctx)
 		}
 		if err != nil {
+			requestErr := err
 			if !l.update(func(state *interactiveState) {
-				state.deviceCode, state.deviceErr = nil, err
+				state.deviceCode, state.deviceErr = nil, requestErr
 			}) {
 				return
 			}
@@ -313,7 +325,7 @@ func (l *interactiveLogin) runDevice() {
 		if result != nil {
 			result <- nil
 		}
-		tokenInfo, waitErr := l.waitDevice(flow, info)
+		tokenInfo, waitErr := flow.WaitToken(l.ctx, info)
 		switch {
 		case l.ctx.Err() != nil:
 			return
@@ -332,24 +344,6 @@ func (l *interactiveLogin) runDevice() {
 			return
 		}
 	}
-}
-
-func (l *interactiveLogin) waitDevice(flow *auth.DeviceFlow, info control.AuthFlowInfo) (auth.TokenInfo, error) {
-	done := make(chan struct{})
-	var worker sync.WaitGroup
-	worker.Go(func() {
-		for {
-			select {
-			case result := <-l.deviceRequests:
-				result <- nil
-			case <-done:
-				return
-			}
-		}
-	})
-	defer worker.Wait()
-	defer close(done)
-	return flow.WaitToken(l.ctx, info)
 }
 
 func newFlow[T any](

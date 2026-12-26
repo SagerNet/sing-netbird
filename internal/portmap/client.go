@@ -6,13 +6,11 @@ import (
 	"context"
 	"crypto/rand"
 	random "math/rand/v2"
-	"net"
 	"net/netip"
 	"sync"
 	"time"
 
 	"github.com/sagernet/sing/common/buf"
-	C "github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -58,46 +56,6 @@ type Config struct {
 	Local       netip.AddrPort
 	Gateway     netip.Addr
 	Description string
-}
-
-func ResolveConfig(finder C.InterfaceFinder, localPort uint16, defaultGateway func() netip.Addr) Config {
-	if localPort == 0 || finder == nil {
-		return Config{}
-	}
-	var gateway netip.Addr
-	if defaultGateway != nil {
-		gateway = defaultGateway()
-	} else {
-		gateway = DefaultGateway()
-	}
-	gateway = gateway.Unmap()
-	if !gateway.Is4() {
-		return Config{}
-	}
-	if iface, err := finder.ByAddr(gateway); err == nil {
-		for _, prefix := range iface.Addresses {
-			if prefix.Contains(gateway) {
-				return Config{
-					Local:   netip.AddrPortFrom(prefix.Addr().Unmap(), localPort),
-					Gateway: gateway,
-				}
-			}
-		}
-	}
-	for _, iface := range finder.Interfaces() {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		for _, prefix := range iface.Addresses {
-			if prefix.Contains(gateway) {
-				return Config{
-					Local:   netip.AddrPortFrom(prefix.Addr().Unmap(), localPort),
-					Gateway: gateway,
-				}
-			}
-		}
-	}
-	return Config{}
 }
 
 type client struct {

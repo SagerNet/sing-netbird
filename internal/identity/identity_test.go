@@ -62,15 +62,15 @@ func TestProfilePersistence(t *testing.T) {
 	if err = reopened.Logout(); err != nil {
 		t.Fatalf("logout: %v", err)
 	}
-	if reopened.PrivateKey() == wgKey || reopened.Registered() {
-		t.Fatal("logout should rotate keys and clear registered")
+	if reopened.PrivateKey() == wgKey || reopened.AuthKey() == authKey || reopened.Registered() || reopened.Email() != "" {
+		t.Fatal("logout should rotate keys and clear the registration and login hint")
 	}
 
 	afterLogout, err := identity.Open(ctx, dir, identity.DefaultManagementURL)
 	if err != nil {
 		t.Fatalf("open after logout: %v", err)
 	}
-	if afterLogout.PrivateKey() == wgKey || afterLogout.Registered() {
-		t.Fatal("reopen after logout should not restore logged-out keys")
+	if afterLogout.PrivateKey() == wgKey || afterLogout.Registered() || afterLogout.Email() != "" {
+		t.Fatal("reopen after logout should not restore the old identity")
 	}
 }

@@ -86,7 +86,6 @@ type FirewallRule struct {
 	Protocol       RuleProtocol
 	CustomProtocol uint8
 	Port           *PortRange
-	PolicyID       []byte
 }
 
 type RouteFirewallRule struct {
@@ -98,6 +97,4 @@ type RouteFirewallRule struct {
 	Port           *PortRange
 	IsDynamic      bool
 	Domains        []string
-	PolicyID       []byte
-	RouteID        string
 }

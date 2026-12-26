@@ -313,7 +313,7 @@ func TestServerStreamDatagramAndUpstreamExchange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go server.ServePacket(bufio.NewPacketConn(udpConn))
+	go server.ServePacket(t.Context(), bufio.NewPacketConn(udpConn))
 
 	query := queryMsg("svc.upstream.example", dns.TypeA)
 	udpResp, _, err := (&dns.Client{Timeout: 5 * time.Second}).Exchange(query, udpConn.LocalAddr().String())
@@ -327,7 +327,7 @@ func TestServerStreamDatagramAndUpstreamExchange(t *testing.T) {
 
 	tcpConn, serverConn := net.Pipe()
 	defer tcpConn.Close()
-	go server.ServeStream(serverConn)
+	go server.ServeStream(t.Context(), serverConn)
 	tcpConn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	rawQuery, err := query.Pack()

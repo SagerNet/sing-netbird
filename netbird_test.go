@@ -13,19 +13,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sagernet/sing-netbird"
+	netbird "github.com/sagernet/sing-netbird"
 	"github.com/sagernet/sing-netbird/control"
 	"github.com/sagernet/sing-netbird/internal/identity"
 	"github.com/sagernet/sing-netbird/internal/peerauth"
 	mgmpb "github.com/sagernet/sing-netbird/internal/proto/management"
 	sigpb "github.com/sagernet/sing-netbird/internal/proto/signal"
+	"github.com/sagernet/sing-netbird/internal/underlaytest"
 	"github.com/sagernet/sing-netbird/key"
 	"github.com/sagernet/sing-netbird/relay"
 	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
-	C "github.com/sagernet/sing/common/control"
-	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -163,7 +162,6 @@ func (s *mockManagementServer) buildSyncResponseLocked(selfPub key.Public) *mgmp
 			PeerConfig: &mgmpb.PeerConfig{
 				Address:                         self.ip,
 				Fqdn:                            self.fqdn,
-				Mtu:                             control.DefaultMTU,
 				PqMlkemMode:                     self.pqMode,
 				RoutingPeerDnsResolutionEnabled: true,
 			},
@@ -243,7 +241,6 @@ func (s *mockManagementServer) Login(_ context.Context, msg *mgmpb.EncryptedMess
 		PeerConfig: &mgmpb.PeerConfig{
 			Address:     rec.ip,
 			Fqdn:        rec.fqdn,
-			Mtu:         control.DefaultMTU,
 			PqMlkemMode: rec.pqMode,
 		},
 	}
@@ -551,15 +548,6 @@ func newTestIdentity(t *testing.T, managementURL string) (stateDirectory string,
 	return stateDirectory, profile.PrivateKey()
 }
 
-func newTestInterfaceFinder(t *testing.T) C.InterfaceFinder {
-	t.Helper()
-	finder := C.NewDefaultInterfaceFinder()
-	if err := finder.Update(); err != nil {
-		t.Fatal(err)
-	}
-	return finder
-}
-
 func startTestClient(t *testing.T, opts netbird.Options) *testClientNode {
 	t.Helper()
 
@@ -568,13 +556,7 @@ func startTestClient(t *testing.T, opts netbird.Options) *testClientNode {
 	}
 	client := netbird.NewClient(opts)
 	err := client.Start(t.Context(), netbird.StartOptions{
-		Environment: netbird.Environment{
-			Logger:          logger.NOP(),
-			DirectDialer:    N.SystemDialer,
-			ControlDialer:   N.SystemDialer,
-			InterfaceFinder: newTestInterfaceFinder(t),
-			DefaultGateway:  func() netip.Addr { return netip.Addr{} },
-		},
+		Environment: underlaytest.System(),
 		Configure: func(cfg netbird.InterfaceConfig) error {
 			n.ifaceMu.Lock()
 			n.iface = cfg
@@ -686,12 +668,8 @@ func TestClientEndToEndMeshAndDNS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	if err := nodeA.client.Resume(ctx); err != nil {
-		t.Fatalf("nodeA WaitReady: %v", err)
-	}
-	if err := nodeB.client.Resume(ctx); err != nil {
-		t.Fatalf("nodeB WaitReady: %v", err)
-	}
+	waitOnline(t, ctx, nodeA.client)
+	waitOnline(t, ctx, nodeB.client)
 
 	snapA := nodeA.client.Snapshot()
 	if !snapA.HasPeerKey(privB.Public()) {
@@ -738,13 +716,11 @@ func TestClientEndToEndMeshAndDNS(t *testing.T) {
 	// Verify Suspend / Resume & Rebind & Logout.
 	nodeA.client.SetSuspended(true)
 	waitCondition(t, 5*time.Second, "client suspended", func() bool {
-		return nodeA.client.Snapshot().State == netbird.StateSuspended
+		return nodeA.client.Snapshot().Suspended
 	})
 
 	nodeA.client.SetSuspended(false)
-	if err := nodeA.client.Resume(ctx); err != nil {
-		t.Fatalf("WaitReady after resume: %v", err)
-	}
+	waitOnline(t, ctx, nodeA.client)
 
 	nodeA.client.Rebind()
 	if err := nodeA.client.Logout(ctx); err != nil {
@@ -824,9 +800,7 @@ func TestClientHARoutesAndExitNodeSelection(t *testing.T) {
 	defer cancel()
 
 	for _, n := range []*testClientNode{clientNode, router1, router2} {
-		if err := n.client.Resume(ctx); err != nil {
-			t.Fatalf("WaitReady: %v", err)
-		}
+		waitOnline(t, ctx, n.client)
 	}
 
 	// Wait for HA route 10.88.0.0/24 to converge on lower-metric router2.
@@ -870,6 +844,10 @@ func (s *fakeExitStack) Close() error {
 func (s *fakeExitStack) WriteInboundBuffers(packets []*buf.Buffer) error {
 	buf.ReleaseMulti(packets)
 	return nil
+}
+
+func (s *fakeExitStack) HasEndpoint(uint8, netip.AddrPort, netip.AddrPort) bool {
+	return false
 }
 
 func (s *fakeExitStack) UpdateAddresses(addresses []netip.Prefix) error {
@@ -956,15 +934,9 @@ func TestClientDynamicDNSAndExitNodeDialer(t *testing.T) {
 		StateDirectory: dirClient,
 	})
 	err := client.Start(t.Context(), netbird.StartOptions{
-		Environment: netbird.Environment{
-			Logger:          logger.NOP(),
-			DirectDialer:    N.SystemDialer,
-			ControlDialer:   N.SystemDialer,
-			InterfaceFinder: newTestInterfaceFinder(t),
-			DefaultGateway:  func() netip.Addr { return netip.Addr{} },
-		},
-		PeerDialer: mockPeerDNSDialer{replyIP: resolvedIP},
-		Configure:  func(netbird.InterfaceConfig) error { return nil },
+		Environment: underlaytest.System(),
+		PeerDialer:  mockPeerDNSDialer{replyIP: resolvedIP},
+		Configure:   func(netbird.InterfaceConfig) error { return nil },
 		WriteInbound: func(batch []*buf.Buffer) error {
 			buf.ReleaseMulti(batch)
 			return nil
@@ -990,12 +962,8 @@ func TestClientDynamicDNSAndExitNodeDialer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	if err := client.Resume(ctx); err != nil {
-		t.Fatalf("client WaitReady: %v", err)
-	}
-	if err := router.client.Resume(ctx); err != nil {
-		t.Fatalf("router WaitReady: %v", err)
-	}
+	waitOnline(t, ctx, client)
+	waitOnline(t, ctx, router.client)
 
 	waitCondition(t, 10*time.Second, "corp-apps route active", func() bool {
 		networks := client.Snapshot().Networks()
@@ -1023,7 +991,7 @@ func TestClientDynamicDNSAndExitNodeDialer(t *testing.T) {
 		t.Fatalf("expected %s routed via router peer, got %v", resolvedIP, peer)
 	}
 
-	// Verify per-connection NewExitNodeDialer allocates ExitNodeStack for exit-eu without setting global exit node.
+	// Verify per-connection NewExitNodeDialer opens a peer stack for exit-eu without setting global exit node.
 	exitDialer := client.NewExitNodeDialer("exit-eu")
 	conn, err := exitDialer.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr("1.1.1.1:443"))
 	if err != nil {
@@ -1043,6 +1011,21 @@ func TestClientDynamicDNSAndExitNodeDialer(t *testing.T) {
 	}
 	if !st.closed.Load() {
 		t.Fatal("expected exit node stack closed on client shutdown")
+	}
+}
+
+func waitOnline(t *testing.T, ctx context.Context, client *netbird.Client) {
+	t.Helper()
+	for {
+		snapshot := client.Snapshot()
+		if snapshot.Online {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("client not online: %v", snapshot.LastError)
+		case <-snapshot.Changed:
+		}
 	}
 }
 

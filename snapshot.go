@@ -1,29 +1,22 @@
 package netbird
 
 import (
+	"context"
 	"net/netip"
 	"slices"
 	"time"
 
 	"github.com/sagernet/sing-netbird/control"
-	nbdns "github.com/sagernet/sing-netbird/internal/dns"
 	"github.com/sagernet/sing-netbird/internal/policy"
 	"github.com/sagernet/sing-netbird/internal/routes"
 	"github.com/sagernet/sing-netbird/key"
 	"github.com/sagernet/sing/common"
 )
 
-type State uint8
-
-const (
-	StateStarting State = iota
-	StateRunning
-	StateSuspended
-	StateFailed
-)
-
 type Snapshot struct {
-	State         State
+	Registered    bool
+	Suspended     bool
+	Online        bool
 	Challenge     *Challenge
 	Error         error
 	LastError     error
@@ -32,6 +25,8 @@ type Snapshot struct {
 	Changed       <-chan struct{}
 	networkView
 
+	active      context.Context
+	cancel      context.CancelFunc
 	connections map[key.Public]PeerConnection
 }
 
@@ -71,7 +66,7 @@ func (s *Snapshot) IsDNSForwarder(destination netip.AddrPort) bool {
 	return s.forwarderPort != 0 && destination.Port() == s.forwarderPort && s.IsLocalAddress(destination.Addr())
 }
 
-func (s *Snapshot) forwardsDomain(name string) bool {
+func (s *networkView) forwardsDomain(name string) bool {
 	return s.forwarderPort != 0 && slices.ContainsFunc(s.Plan.ServerDomains, func(domain routes.DynamicDomain) bool {
 		return domain.Match(name)
 	})
@@ -82,7 +77,7 @@ func (s *Snapshot) PeerByIP(ip netip.Addr) *control.RemotePeer {
 }
 
 func (s *Snapshot) PeerConnection(publicKey key.Public) PeerConnection {
-	if s.State == StateSuspended {
+	if s.Suspended {
 		return PeerConnection{State: ConnectionSuspended}
 	}
 	return s.connections[publicKey]
@@ -103,7 +98,7 @@ func (s *Snapshot) ExitNodes() []Network {
 }
 
 func (s *Snapshot) effectiveNetworks(networks []Network) []Network {
-	if s.State == StateRunning {
+	if s.Online {
 		return networks
 	}
 	return common.Map(networks, func(network Network) Network {
@@ -156,7 +151,6 @@ func (s *Snapshot) PreferredAddress(address netip.Addr) bool {
 
 func emptyView() networkView {
 	return networkView{
-		DNS:         nbdns.New(nil, nbdns.Options{DisableDNS: true}),
 		peersByKey:  make(map[key.Public]*control.RemotePeer),
 		peersByIP:   make(map[netip.Addr]*control.RemotePeer),
 		peersByFQDN: make(map[string]*control.RemotePeer),

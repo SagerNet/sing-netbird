@@ -6,20 +6,20 @@ import (
 	"net/netip"
 	"sync"
 
+	"github.com/sagernet/sing-netbird/internal/underlay"
+	"github.com/sagernet/sing-wireguard/udp"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
-	C "github.com/sagernet/sing/common/control"
+	"github.com/sagernet/sing/common/control"
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
-	N "github.com/sagernet/sing/common/network"
 )
 
 type ManagerOptions struct {
-	InterfaceFinder C.InterfaceFinder
-	ListenPacket    func(ctx context.Context, network string, address netip.AddrPort) (net.PacketConn, error)
-	DirectDialer    N.Dialer
-	DefaultGateway  func() netip.Addr
-	Description     string
-	Logger          logger.Logger
-	OnChange        func(Mapping)
+	Network     underlay.Network
+	Description string
+	Logger      logger.Logger
+	OnChange    func(Mapping)
 }
 
 type Manager struct {
@@ -37,19 +37,42 @@ func NewManager(options ManagerOptions) *Manager {
 	if options.Logger == nil {
 		options.Logger = logger.NOP()
 	}
-	if options.ListenPacket == nil {
-		options.ListenPacket = func(ctx context.Context, network string, address netip.AddrPort) (net.PacketConn, error) {
-			var lc net.ListenConfig
-			return lc.ListenPacket(ctx, network, address.String())
-		}
-	}
 	return &Manager{options: options}
 }
 
-func (m *Manager) Update(ctx context.Context, localPort uint16) {
-	config := ResolveConfig(m.options.InterfaceFinder, localPort, m.options.DefaultGateway)
-	config.Description = m.options.Description
-	m.UpdateConfig(ctx, config)
+func (m *Manager) Update(ctx context.Context, socket *udp.Socket) {
+	gateway, local, err := m.findGateway(ctx, socket)
+	if err != nil {
+		m.options.Logger.Debug(E.Cause(err, "skip port mapping"))
+	}
+	m.UpdateConfig(ctx, Config{Local: local, Gateway: gateway, Description: m.options.Description})
+}
+
+func (m *Manager) findGateway(ctx context.Context, socket *udp.Socket) (gateway netip.Addr, local netip.AddrPort, err error) {
+	if socket == nil {
+		return netip.Addr{}, netip.AddrPort{}, E.New("no IPv4 listener")
+	}
+	interfaces, err := m.options.Network.Interfaces(ctx)
+	if err != nil {
+		return netip.Addr{}, netip.AddrPort{}, E.Cause(err, "list interfaces")
+	}
+	interfaces = common.Filter(interfaces, func(it control.Interface) bool {
+		return it.Flags&net.FlagUp != 0 && it.Flags&net.FlagLoopback == 0 && common.Any(it.Addresses, func(prefix netip.Prefix) bool {
+			return socket.Receives(prefix.Addr())
+		})
+	})
+	gateway = m.options.Network.DefaultGateway4(ctx, interfaces)
+	if !gateway.IsValid() {
+		return netip.Addr{}, netip.AddrPort{}, E.New("no default IPv4 gateway")
+	}
+	for _, iface := range interfaces {
+		for _, prefix := range iface.Addresses {
+			if prefix.Contains(gateway) && socket.Receives(prefix.Addr()) {
+				return gateway, netip.AddrPortFrom(prefix.Addr(), socket.LocalPort()), nil
+			}
+		}
+	}
+	return netip.Addr{}, netip.AddrPort{}, E.New("no local address on the network of gateway ", gateway)
 }
 
 func (m *Manager) UpdateConfig(ctx context.Context, config Config) {
@@ -64,7 +87,7 @@ func (m *Manager) UpdateConfig(ctx context.Context, config Config) {
 		m.setCurrent(Mapping{})
 		return
 	}
-	socket, err := m.options.ListenPacket(ctx, "udp4", netip.AddrPortFrom(config.Local.Addr(), 0))
+	socket, err := m.options.Network.ListenUDP(ctx, config.Local.Addr())
 	if err != nil {
 		m.options.Logger.Debug("open port mapper: ", err)
 		m.config = Config{}
@@ -77,7 +100,7 @@ func (m *Manager) UpdateConfig(ctx context.Context, config Config) {
 	m.setCurrent(Mapping{})
 	m.cancel = cancel
 	m.wait.Go(func() {
-		Run(runCtx, config, bufio.NewPacketConn(socket), m.options.DirectDialer, m.options.Logger, updates)
+		Run(runCtx, config, bufio.NewPacketConn(socket), m.options.Network, m.options.Logger, updates)
 		close(updates)
 	})
 	m.wait.Go(func() {

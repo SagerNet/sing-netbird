@@ -64,7 +64,6 @@ type fragmentKey struct {
 }
 
 type tcpEntry struct {
-	peer      atomic.Pointer[key.Public]
 	originDir uint8
 	state     atomic.Int32
 	tombstone atomic.Bool
@@ -73,18 +72,6 @@ type tcpEntry struct {
 
 func (e *tcpEntry) getState() tcpState {
 	return tcpState(e.state.Load())
-}
-
-func (e *tcpEntry) isBoundTo(peer key.Public) bool {
-	bound := e.peer.Load()
-	return bound != nil && *bound == peer
-}
-
-func (e *tcpEntry) bind(peer key.Public) {
-	if !e.isBoundTo(peer) {
-		bound := peer
-		e.peer.Store(&bound)
-	}
 }
 
 func (e *tcpEntry) isSupersededBy(flags header.TCPFlags, now time.Time) bool {
@@ -143,23 +130,20 @@ func (e *tcpEntry) advance(flags header.TCPFlags, packetDir uint8, now time.Time
 	}
 }
 
-type udpEntry struct {
-	peer key.Public
-}
-
-type icmpEntry struct {
-	peer key.Public
+type fragmentOwner struct {
+	peer  key.Public
+	stack bool
 }
 
 type fragmentEntry struct {
-	peer           key.Public
+	owner          fragmentOwner
 	headerEndBytes uint16
 }
 
 type conntrack struct {
 	tcp       *cache.LruCache[flowKey, *tcpEntry]
-	udp       *cache.LruCache[flowKey, udpEntry]
-	icmp      *cache.LruCache[icmpFlowKey, icmpEntry]
+	udp       *cache.LruCache[flowKey, struct{}]
+	icmp      *cache.LruCache[icmpFlowKey, struct{}]
 	fragments *cache.LruCache[fragmentKey, fragmentEntry]
 }
 
@@ -171,27 +155,20 @@ func newConntrack() conntrack {
 			cache.WithUpdateAgeOnGet[flowKey, *tcpEntry](),
 		),
 		udp: cache.New(
-			cache.WithSize[flowKey, udpEntry](65536),
-			cache.WithAge[flowKey, udpEntry](udpFlowAge),
-			cache.WithUpdateAgeOnGet[flowKey, udpEntry](),
+			cache.WithSize[flowKey, struct{}](65536),
+			cache.WithAge[flowKey, struct{}](udpFlowAge),
+			cache.WithUpdateAgeOnGet[flowKey, struct{}](),
 		),
 		icmp: cache.New(
-			cache.WithSize[icmpFlowKey, icmpEntry](16384),
-			cache.WithAge[icmpFlowKey, icmpEntry](icmpFlowAge),
-			cache.WithUpdateAgeOnGet[icmpFlowKey, icmpEntry](),
+			cache.WithSize[icmpFlowKey, struct{}](16384),
+			cache.WithAge[icmpFlowKey, struct{}](icmpFlowAge),
+			cache.WithUpdateAgeOnGet[icmpFlowKey, struct{}](),
 		),
 		fragments: cache.New(
 			cache.WithSize[fragmentKey, fragmentEntry](16384),
 			cache.WithAge[fragmentKey, fragmentEntry](fragmentAge),
 		),
 	}
-}
-
-func (c *conntrack) clear() {
-	c.tcp.Clear()
-	c.udp.Clear()
-	c.icmp.Clear()
-	c.fragments.Clear()
 }
 
 func (c *conntrack) matchOutboundReply(p *packet, now time.Time) bool {
@@ -220,12 +197,11 @@ func (c *conntrack) matchOutboundReply(p *packet, now time.Time) bool {
 	return false
 }
 
-func (c *conntrack) trackOutboundNew(peer key.Public, p *packet, now time.Time) {
+func (c *conntrack) trackOutboundNew(p *packet, now time.Time) {
 	switch p.protocol {
 	case protoTCP:
 		fwdKey := flowKey{source: p.source, destination: p.destination}
 		if entry, ok := c.tcp.Load(fwdKey); ok && !entry.isSupersededBy(p.tcpFlags, now) {
-			entry.bind(peer)
 			entry.advance(p.tcpFlags, dirEgress, now)
 			return
 		}
@@ -233,23 +209,18 @@ func (c *conntrack) trackOutboundNew(peer key.Public, p *packet, now time.Time) 
 			return
 		}
 		entry := &tcpEntry{originDir: dirEgress}
-		entry.bind(peer)
 		entry.state.Store(int32(tcpStateNew))
 		entry.advance(p.tcpFlags, dirEgress, now)
 		c.tcp.Store(fwdKey, entry)
 	case protoUDP:
-		c.udp.Store(flowKey{source: p.source, destination: p.destination}, udpEntry{
-			peer: peer,
-		})
+		c.udp.Store(flowKey{source: p.source, destination: p.destination}, struct{}{})
 	case protoICMPv4, protoICMPv6:
 		if p.isICMPEchoRequest() {
 			c.icmp.Store(icmpFlowKey{
 				source:      p.source.Addr(),
 				destination: p.destination.Addr(),
 				id:          p.icmpIdent,
-			}, icmpEntry{
-				peer: peer,
-			})
+			}, struct{}{})
 		}
 	}
 }
@@ -270,70 +241,98 @@ func (c *conntrack) trackInbound(p *packet, now time.Time) {
 		entry.advance(p.tcpFlags, dirIngress, now)
 		c.tcp.Store(fwdKey, entry)
 	case protoUDP:
-		c.udp.Store(flowKey{source: p.source, destination: p.destination}, udpEntry{})
+		c.udp.Store(flowKey{source: p.source, destination: p.destination}, struct{}{})
 	case protoICMPv4, protoICMPv6:
 		if p.isICMPEchoRequest() {
 			c.icmp.Store(icmpFlowKey{
 				source:      p.source.Addr(),
 				destination: p.destination.Addr(),
 				id:          p.icmpIdent,
-			}, icmpEntry{})
+			}, struct{}{})
 		}
 	}
 }
 
-func (c *conntrack) matchInboundReturn(p *packet, exitPeer *key.Public, now time.Time) bool {
+func (c *conntrack) matchInboundReturn(p *packet, now time.Time) bool {
 	switch p.protocol {
 	case protoTCP:
 		if !isValidTCPFlags(p.tcpFlags) {
 			return false
 		}
 		entry, exists := c.tcp.Load(flowKey{source: p.destination, destination: p.source})
-		if !exists || exitPeer != nil && !entry.isBoundTo(*exitPeer) || entry.isSupersededBy(p.tcpFlags, now) {
-			return false
-		}
-		if !isValidTCPStateForFlags(entry.getState(), p.tcpFlags) {
+		if !exists || entry.isSupersededBy(p.tcpFlags, now) || !isValidTCPStateForFlags(entry.getState(), p.tcpFlags) {
 			return false
 		}
 		entry.advance(p.tcpFlags, dirIngress, now)
 		return true
 	case protoUDP:
-		entry, exists := c.udp.Load(flowKey{source: p.destination, destination: p.source})
-		return exists && (exitPeer == nil || entry.peer == *exitPeer)
+		_, exists := c.udp.Load(flowKey{source: p.destination, destination: p.source})
+		return exists
 	case protoICMPv4, protoICMPv6:
 		if !p.isICMPEchoReply() {
 			return false
 		}
-		entry, exists := c.icmp.Load(icmpFlowKey{
+		_, exists := c.icmp.Load(icmpFlowKey{
 			source:      p.destination.Addr(),
 			destination: p.source.Addr(),
 			id:          p.icmpIdent,
 		})
-		return exists && (exitPeer == nil || entry.peer == *exitPeer)
+		return exists
 	}
 	return false
 }
 
-func (c *conntrack) isOutboundFlow(p *packet, exitPeer key.Public, now time.Time) bool {
-	switch p.protocol {
-	case protoTCP:
-		entry, exists := c.tcp.Load(flowKey{source: p.source, destination: p.destination})
-		return exists && entry.isBoundTo(exitPeer) && !entry.tombstone.Load() && !entry.expired(now)
-	case protoUDP:
-		entry, exists := c.udp.Load(flowKey{source: p.source, destination: p.destination})
-		return exists && entry.peer == exitPeer
-	case protoICMPv4, protoICMPv6:
-		if !p.isICMPEchoRequest() {
+func (c *conntrack) releaseUDP(p *packet) {
+	if p.protocol == protoUDP {
+		c.udp.Delete(flowKey{source: p.source, destination: p.destination})
+	}
+}
+
+func (c *conntrack) ownedByStack(stack Stack, peer key.Public, p *packet) bool {
+	owner := fragmentOwner{peer: peer, stack: true}
+	if p.continuation {
+		return c.matchFragment(p, owner)
+	}
+	protocol, local, remote := p.protocol, p.destination, p.source
+	if p.isICMPError() {
+		original, valid := p.embeddedPacket()
+		if !valid {
 			return false
 		}
-		entry, exists := c.icmp.Load(icmpFlowKey{
-			source:      p.source.Addr(),
-			destination: p.destination.Addr(),
-			id:          p.icmpIdent,
-		})
-		return exists && entry.peer == exitPeer
+		protocol, local, remote = original.protocol, original.source, original.destination
 	}
-	return false
+	if protocol == protoUDP {
+		if _, routed := c.udp.Load(flowKey{source: local, destination: remote}); routed {
+			return false
+		}
+	}
+	if !stack.HasEndpoint(protocol, local, remote) {
+		return false
+	}
+	if p.more {
+		c.trackFragment(p, owner)
+	}
+	return true
+}
+
+func (c *conntrack) trackFragment(p *packet, owner fragmentOwner) {
+	c.fragments.Store(p.fragmentKey(), fragmentEntry{
+		owner:          owner,
+		headerEndBytes: uint16(min(len(p.transport), 0xffff)),
+	})
+}
+
+func (c *conntrack) matchFragment(p *packet, owner fragmentOwner) bool {
+	fragKey := p.fragmentKey()
+	entry, found := c.fragments.Load(fragKey)
+	if !found || entry.owner != owner {
+		return false
+	}
+	if p.fragmentOffset < entry.headerEndBytes {
+		c.fragments.Delete(fragKey)
+		return false
+	}
+	return true
 }
 
 func isValidTCPFlags(flags header.TCPFlags) bool {

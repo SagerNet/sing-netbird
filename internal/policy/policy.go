@@ -4,7 +4,6 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/sagernet/sing-netbird/control"
@@ -31,17 +30,11 @@ type Options struct {
 	BlockedRoutes    []netip.Prefix
 }
 
-type Verdict struct {
-	Allowed  bool
-	PolicyID []byte
-}
-
 type ruleMatcher struct {
 	protocol       control.RuleProtocol
 	customProtocol uint8
 	port           control.PortRange
 	hasPort        bool
-	policyID       []byte
 }
 
 func (m *ruleMatcher) match(protocol uint8, port uint16) bool {
@@ -113,10 +106,7 @@ type Policy struct {
 	staticRouteDeny  *bart.Table[[]*routeRule]
 	staticRouteAllow *bart.Table[[]*routeRule]
 	dynamicRules     []*routeRule
-
-	routes         atomic.Pointer[routeIndex]
-	dynamicAccess  sync.Mutex
-	domainPrefixes map[string][]netip.Prefix
+	routes           atomic.Pointer[routeIndex]
 }
 
 func New(network *control.NetworkMap, options Options) (*Policy, error) {
@@ -125,7 +115,6 @@ func New(network *control.NetworkMap, options Options) (*Policy, error) {
 		peerAllow:        new(bart.Table[[]*ruleMatcher]),
 		staticRouteDeny:  new(bart.Table[[]*routeRule]),
 		staticRouteAllow: new(bart.Table[[]*routeRule]),
-		domainPrefixes:   make(map[string][]netip.Prefix),
 	}
 	if len(options.BlockedRoutes) > 0 {
 		var builder netipx.IPSetBuilder
@@ -185,7 +174,7 @@ func (p *Policy) addPeerRule(raw control.FirewallRule) error {
 	if len(raw.Sources) == 0 {
 		return nil
 	}
-	matcher, err := buildMatcher(raw.Protocol, raw.CustomProtocol, raw.Port, raw.PolicyID)
+	matcher, err := buildMatcher(raw.Protocol, raw.CustomProtocol, raw.Port)
 	if err != nil {
 		return err
 	}
@@ -223,7 +212,7 @@ func (p *Policy) addRouteRule(raw control.RouteFirewallRule, dynamicDNSRoutes bo
 	if len(raw.SourceRanges) == 0 {
 		return nil
 	}
-	matcher, err := buildMatcher(raw.Protocol, raw.CustomProtocol, raw.Port, raw.PolicyID)
+	matcher, err := buildMatcher(raw.Protocol, raw.CustomProtocol, raw.Port)
 	if err != nil {
 		return err
 	}
@@ -282,11 +271,10 @@ func (p *Policy) addRouteRule(raw control.RouteFirewallRule, dynamicDNSRoutes bo
 	return nil
 }
 
-func buildMatcher(protocol control.RuleProtocol, custom uint8, port *control.PortRange, policyID []byte) (*ruleMatcher, error) {
+func buildMatcher(protocol control.RuleProtocol, custom uint8, port *control.PortRange) (*ruleMatcher, error) {
 	m := &ruleMatcher{
 		protocol:       protocol,
 		customProtocol: custom,
-		policyID:       slices.Clone(policyID),
 	}
 	if port != nil && !port.IsZero() {
 		if port.Start == 0 || port.Start > port.End {
@@ -298,91 +286,44 @@ func buildMatcher(protocol control.RuleProtocol, custom uint8, port *control.Por
 	return m, nil
 }
 
-func (p *Policy) AllowPeer(protocol uint8, source, destination netip.AddrPort) Verdict {
+func (p *Policy) AllowPeer(protocol uint8, source, destination netip.AddrPort) bool {
 	if p == nil {
-		return Verdict{}
+		return false
 	}
 	if p.peerLegacyAllow {
-		return Verdict{Allowed: true}
+		return true
 	}
 	srcAddr := source.Addr().Unmap()
 	if !srcAddr.IsValid() {
-		return Verdict{}
+		return false
 	}
 	hostPrefix := netip.PrefixFrom(srcAddr, srcAddr.BitLen())
-	if id, matched := matchPeerTable(p.peerDeny, hostPrefix, protocol, destination.Port()); matched {
-		return Verdict{Allowed: false, PolicyID: id}
-	}
-	if id, matched := matchPeerTable(p.peerAllow, hostPrefix, protocol, destination.Port()); matched {
-		return Verdict{Allowed: true, PolicyID: id}
-	}
-	return Verdict{}
+	return !matchPeerTable(p.peerDeny, hostPrefix, protocol, destination.Port()) &&
+		matchPeerTable(p.peerAllow, hostPrefix, protocol, destination.Port())
 }
 
-func (p *Policy) AllowRoute(protocol uint8, source, destination netip.AddrPort) Verdict {
+func (p *Policy) AllowRoute(protocol uint8, source, destination netip.AddrPort) bool {
 	if p == nil {
-		return Verdict{}
+		return false
 	}
 	srcAddr := source.Addr().Unmap()
 	dstAddr := destination.Addr().Unmap()
 	if !srcAddr.IsValid() || !dstAddr.IsValid() {
-		return Verdict{}
+		return false
 	}
 	if p.blockedRoutes != nil && p.blockedRoutes.Contains(dstAddr) {
-		return Verdict{}
+		return false
 	}
 	if p.routeLegacyAllow {
-		return Verdict{Allowed: true}
+		return true
 	}
 	idx := p.routes.Load()
 	dstPrefix := netip.PrefixFrom(dstAddr, dstAddr.BitLen())
-	if id, matched := matchRouteTable(idx.deny, dstPrefix, srcAddr, protocol, destination.Port()); matched {
-		return Verdict{Allowed: false, PolicyID: id}
-	}
-	if id, matched := matchRouteTable(idx.allow, dstPrefix, srcAddr, protocol, destination.Port()); matched {
-		return Verdict{Allowed: true, PolicyID: id}
-	}
-	return Verdict{}
+	return !matchRouteTable(idx.deny, dstPrefix, srcAddr, protocol, destination.Port()) &&
+		matchRouteTable(idx.allow, dstPrefix, srcAddr, protocol, destination.Port())
 }
 
-func (p *Policy) AddDomainPrefixes(domain string, prefixes []netip.Prefix) {
-	if p == nil || len(prefixes) == 0 {
-		return
-	}
-	key := normalizeDomain(domain)
-	if key == "" {
-		return
-	}
-	p.dynamicAccess.Lock()
-	defer p.dynamicAccess.Unlock()
-	merged := append(slices.Clone(p.domainPrefixes[key]), prefixes...)
-	normalized := normalizePrefixes(merged)
-	if slices.Equal(p.domainPrefixes[key], normalized) {
-		return
-	}
-	p.domainPrefixes[key] = normalized
-	p.rebuildDynamicLocked()
-}
-
-func (p *Policy) InheritDynamicPrefixes(previous *Policy) {
-	if p == nil || previous == nil || len(p.dynamicRules) == 0 {
-		return
-	}
-	p.dynamicAccess.Lock()
-	defer p.dynamicAccess.Unlock()
-	previous.dynamicAccess.Lock()
-	for domain, prefixes := range previous.domainPrefixes {
-		if slices.ContainsFunc(p.dynamicRules, func(rule *routeRule) bool { return rule.matchDomain(domain) }) {
-			p.domainPrefixes[domain] = slices.Clone(prefixes)
-		}
-	}
-	previous.dynamicAccess.Unlock()
-	if len(p.domainPrefixes) > 0 {
-		p.rebuildDynamicLocked()
-	}
-}
-
-func (p *Policy) rebuildDynamicLocked() {
+func (p *Policy) SetDomainPrefixes(domainPrefixes map[string][]netip.Prefix) {
 	if len(p.dynamicRules) == 0 {
 		return
 	}
@@ -393,7 +334,7 @@ func (p *Policy) rebuildDynamicLocked() {
 		if rule.action == control.RuleActionDrop {
 			target = deny
 		}
-		for domain, prefixes := range p.domainPrefixes {
+		for domain, prefixes := range domainPrefixes {
 			if !rule.matchDomain(domain) {
 				continue
 			}
@@ -405,26 +346,26 @@ func (p *Policy) rebuildDynamicLocked() {
 	p.routes.Store(&routeIndex{deny: deny, allow: allow})
 }
 
-func matchPeerTable(table *bart.Table[[]*ruleMatcher], hostPrefix netip.Prefix, protocol uint8, port uint16) ([]byte, bool) {
+func matchPeerTable(table *bart.Table[[]*ruleMatcher], hostPrefix netip.Prefix, protocol uint8, port uint16) bool {
 	for _, rules := range table.Supernets(hostPrefix) {
 		for _, rule := range rules {
 			if rule.match(protocol, port) {
-				return rule.policyID, true
+				return true
 			}
 		}
 	}
-	return nil, false
+	return false
 }
 
-func matchRouteTable(table *bart.Table[[]*routeRule], dstPrefix netip.Prefix, srcAddr netip.Addr, protocol uint8, dstPort uint16) ([]byte, bool) {
+func matchRouteTable(table *bart.Table[[]*routeRule], dstPrefix netip.Prefix, srcAddr netip.Addr, protocol uint8, dstPort uint16) bool {
 	for _, rules := range table.Supernets(dstPrefix) {
 		for _, rule := range rules {
 			if rule.sources.Contains(srcAddr) && rule.match(protocol, dstPort) {
-				return rule.policyID, true
+				return true
 			}
 		}
 	}
-	return nil, false
+	return false
 }
 
 func insertRule[T any](table *bart.Table[[]T], prefix netip.Prefix, rule T) {
@@ -468,20 +409,4 @@ func parseDomainPattern(raw string) (domainPattern, bool) {
 		return domainPattern{domain: rest, wildcard: true}, true
 	}
 	return domainPattern{domain: d}, true
-}
-
-func normalizePrefixes(prefixes []netip.Prefix) []netip.Prefix {
-	out := make([]netip.Prefix, 0, len(prefixes))
-	for _, prefix := range prefixes {
-		if normalized := unmapPrefix(prefix); normalized.IsValid() {
-			out = append(out, normalized)
-		}
-	}
-	slices.SortFunc(out, func(a, b netip.Prefix) int {
-		if cmp := a.Addr().Compare(b.Addr()); cmp != 0 {
-			return cmp
-		}
-		return a.Bits() - b.Bits()
-	})
-	return slices.Compact(out)
 }

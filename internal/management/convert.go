@@ -27,15 +27,11 @@ func toProtoMeta(meta control.SystemMeta) *pb.PeerSystemMeta {
 	if !meta.Flags.DisableIPv6 {
 		capabilities = append(capabilities, pb.PeerCapability_PeerCapabilityIPv6Overlay)
 	}
-	core := meta.Core
-	if core == "" {
-		core = meta.OSVersion
-	}
-	return &pb.PeerSystemMeta{
+	protoMeta := &pb.PeerSystemMeta{
 		Hostname:       meta.Hostname,
 		GoOS:           meta.GoOS,
 		Kernel:         meta.Kernel,
-		Core:           core,
+		Core:           meta.OSVersion,
 		Platform:       meta.Platform,
 		OS:             meta.OS,
 		NetbirdVersion: meta.NetBirdVersion,
@@ -51,6 +47,37 @@ func toProtoMeta(meta control.SystemMeta) *pb.PeerSystemMeta {
 		// SyncMessageVersion 0 (Base) keeps Management sending expanded NetworkMap instead of NetworkMapEnvelope.
 		SyncMessageVersion: 0,
 	}
+	if meta.Posture != nil {
+		protoMeta.NetworkAddresses = common.Map(meta.Posture.NetworkAddresses, func(it netip.Prefix) *pb.NetworkAddress {
+			return &pb.NetworkAddress{NetIP: it.String()}
+		})
+		protoMeta.Files = common.Map(meta.Posture.RunningProcesses, func(it string) *pb.File {
+			return &pb.File{Path: it, Exist: true, ProcessIsRunning: true}
+		})
+		protoMeta.CertificateProofs = common.Map(meta.Posture.CertificateProofs, func(it control.CertificateProof) *pb.CertificateProof {
+			return &pb.CertificateProof{
+				Nonce:     it.Nonce,
+				Chain:     it.Chain,
+				SigAlg:    it.SignatureAlgorithm,
+				Signature: it.Signature,
+			}
+		})
+	}
+	return protoMeta
+}
+
+func fromProtoChecks(checks []*pb.Checks) control.Checks {
+	var out control.Checks
+	for _, check := range checks {
+		out.Processes = append(out.Processes, check.GetFiles()...)
+		if challenge := check.GetCertificateChallenge(); challenge != nil {
+			out.Challenges = append(out.Challenges, control.CertificateChallenge{
+				Nonce:          challenge.GetNonce(),
+				CACertificates: challenge.GetCaCertificates(),
+			})
+		}
+	}
+	return out
 }
 
 func toPunycodeLabels(labels []string) []string {
@@ -77,6 +104,7 @@ func fromProtoLoginResponse(localKey key.Public, resp *pb.LoginResponse) (*Login
 	return &LoginResult{
 		Self:    self,
 		Servers: fromProtoServerConfig(resp.GetNetbirdConfig()),
+		Checks:  fromProtoChecks(resp.GetChecks()),
 	}, nil
 }
 
@@ -106,6 +134,8 @@ func fromProtoSyncResponse(localKey key.Public, resp *pb.SyncResponse) (*control
 
 	if nm != nil {
 		result.Serial = nm.GetSerial()
+		checks := fromProtoChecks(resp.GetChecks())
+		result.Checks = &checks
 		if !nm.GetRemotePeersIsEmpty() {
 			rawPeers := nm.GetRemotePeers()
 			if len(rawPeers) == 0 && len(resp.GetRemotePeers()) > 0 {
@@ -158,10 +188,6 @@ func fromProtoPeerConfig(localKey key.Public, pc *pb.PeerConfig) (*control.SelfP
 		}
 		addr6 = parsed
 	}
-	mtu := uint16(control.DefaultMTU)
-	if rawMTU := pc.GetMtu(); rawMTU > 0 && rawMTU <= math.MaxUint16 {
-		mtu = uint16(rawMTU)
-	}
 	var aligned *control.AlignedHeartbeat
 	if ah := pc.GetAlignedHeartbeat(); ah != nil {
 		var period time.Duration
@@ -177,9 +203,7 @@ func fromProtoPeerConfig(localKey key.Public, pc *pb.PeerConfig) (*control.SelfP
 		Key:                             localKey,
 		Address:                         addr4,
 		AddressV6:                       addr6,
-		DNS:                             pc.GetDns(),
 		FQDN:                            pc.GetFqdn(),
-		MTU:                             mtu,
 		RoutingPeerDNSResolutionEnabled: pc.GetRoutingPeerDnsResolutionEnabled(),
 		LazyConnectionEnabled:           pc.GetLazyConnectionEnabled(),
 		PQMode:                          fromProtoSelfPQMode(pc.GetPqMlkemMode()),
@@ -422,7 +446,6 @@ func fromProtoFirewallRules(rules []*pb.FirewallRule) ([]control.FirewallRule, e
 			Protocol:       protocol,
 			CustomProtocol: uint8(r.GetCustomProtocol()),
 			Port:           portRange,
-			PolicyID:       bytes.Clone(r.GetPolicyID()),
 		})
 	}
 	return out, nil
@@ -515,8 +538,6 @@ func fromProtoRouteFirewallRules(rules []*pb.RouteFirewallRule) ([]control.Route
 			Port:           portRange,
 			IsDynamic:      r.GetIsDynamic(),
 			Domains:        common.Map(r.GetDomains(), strings.ToLower),
-			PolicyID:       bytes.Clone(r.GetPolicyID()),
-			RouteID:        r.GetRouteID(),
 		})
 	}
 	return out, nil
@@ -669,7 +690,6 @@ func fromProtoPKCEFlow(resp *pb.PKCEAuthorizationFlow) (*control.AuthFlowConfig,
 	return &control.AuthFlowConfig{
 		ClientID:              cfg.GetClientID(),
 		ClientSecret:          cfg.GetClientSecret(), //nolint:staticcheck // forwarded for older IdP configurations
-		Domain:                cfg.GetDomain(),
 		Audience:              cfg.GetAudience(),
 		AuthorizationEndpoint: cfg.GetAuthorizationEndpoint(),
 		TokenEndpoint:         cfg.GetTokenEndpoint(),
@@ -690,7 +710,6 @@ func fromProtoDeviceFlow(resp *pb.DeviceAuthorizationFlow) (*control.AuthFlowCon
 	return &control.AuthFlowConfig{
 		ClientID:           cfg.GetClientID(),
 		ClientSecret:       cfg.GetClientSecret(), //nolint:staticcheck // forwarded for older IdP configurations
-		Domain:             cfg.GetDomain(),
 		Audience:           cfg.GetAudience(),
 		DeviceAuthEndpoint: cfg.GetDeviceAuthEndpoint(),
 		TokenEndpoint:      cfg.GetTokenEndpoint(),

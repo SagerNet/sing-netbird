@@ -50,6 +50,7 @@ type Options struct {
 type LoginResult struct {
 	Self    *control.SelfPeer
 	Servers *control.ServerConfig
+	Checks  control.Checks
 }
 
 type cachedServerKey struct {

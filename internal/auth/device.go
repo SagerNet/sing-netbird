@@ -164,37 +164,18 @@ func (f *DeviceFlow) WaitToken(ctx context.Context, info control.AuthFlowInfo) (
 			return TokenInfo{}, E.New(cmp.Or(tokenResp.ErrorDescription, tokenResp.Error))
 		}
 
-		tokenInfo := TokenInfo{
-			AccessToken:  tokenResp.AccessToken,
-			RefreshToken: tokenResp.RefreshToken,
-			IDToken:      tokenResp.IDToken,
-			TokenType:    tokenResp.TokenType,
-			ExpiresIn:    time.Duration(tokenResp.ExpiresIn) * time.Second,
-			UseIDToken:   f.config.UseIDToken,
-		}
-		if err := ValidateTokenAudience(tokenInfo.Token(), f.config.Audience); err != nil {
+		tokenInfo, err := tokenResp.validate(f.config.Audience, f.config.UseIDToken)
+		if err != nil {
 			return TokenInfo{}, E.Cause(err, "validate device flow token")
-		}
-		if tokenInfo.IDToken != "" {
-			if email, fromEmail, err := ParseEmailFromIDToken(tokenInfo.IDToken); err == nil {
-				tokenInfo.Email = email
-				if fromEmail {
-					tokenInfo.EmailClaim = email
-				}
-			}
 		}
 		return tokenInfo, nil
 	}
 }
 
 type deviceTokenResponse struct {
+	tokenResponse
 	Error            string `json:"error"`
 	ErrorDescription string `json:"error_description"`
-	AccessToken      string `json:"access_token"`
-	RefreshToken     string `json:"refresh_token"`
-	IDToken          string `json:"id_token"`
-	TokenType        string `json:"token_type"`
-	ExpiresIn        int    `json:"expires_in"`
 }
 
 func (f *DeviceFlow) pollToken(ctx context.Context, deviceCode string) (deviceTokenResponse, error) {

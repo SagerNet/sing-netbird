@@ -25,7 +25,6 @@ func orderedPeerKeys() (responder key.Public, initiator key.Public) {
 type fakeCallbacks struct {
 	mu       sync.Mutex
 	psks     map[key.Public]pqkem.PSK
-	gens     map[key.Public]uint64
 	failed   []key.Public
 	failOnce bool
 }
@@ -33,11 +32,10 @@ type fakeCallbacks struct {
 func newFakeCallbacks() *fakeCallbacks {
 	return &fakeCallbacks{
 		psks: make(map[key.Public]pqkem.PSK),
-		gens: make(map[key.Public]uint64),
 	}
 }
 
-func (f *fakeCallbacks) OnNewPSKReady(remote key.Public, gen uint64, psk pqkem.PSK, _ bool) error {
+func (f *fakeCallbacks) OnNewPSKReady(remote key.Public, psk pqkem.PSK) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failOnce {
@@ -45,7 +43,6 @@ func (f *fakeCallbacks) OnNewPSKReady(remote key.Public, gen uint64, psk pqkem.P
 		return errInjectedApply
 	}
 	f.psks[remote] = psk
-	f.gens[remote] = gen
 	return nil
 }
 

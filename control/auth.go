@@ -13,7 +13,6 @@ const (
 type AuthFlowConfig struct {
 	ClientID              string
 	ClientSecret          string
-	Domain                string
 	Audience              string
 	DeviceAuthEndpoint    string
 	AuthorizationEndpoint string

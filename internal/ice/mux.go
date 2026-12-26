@@ -12,8 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/sagernet/sing-netbird/control"
-	"github.com/sagernet/sing-wireguard"
+	"github.com/sagernet/sing-netbird/internal/turn"
+	"github.com/sagernet/sing-netbird/internal/underlay"
+	wireguard "github.com/sagernet/sing-wireguard"
 	"github.com/sagernet/sing-wireguard/udp"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -30,18 +31,23 @@ const (
 
 type MuxOptions struct {
 	Logger          logger.Logger
-	Listener        udp.Listener
-	Detour          N.Dialer
+	Path            udp.Path
+	Network         underlay.Network
+	Relay           underlay.Service
 	ListenPort      uint16
 	MTU             int
 	InboundHeadroom int
 	OverlayPrefixes []netip.Prefix
 	STUNCacheTTL    time.Duration
-	OnPacket        func(source netip.AddrPort, packet *buf.Buffer)
-	OnPackets       func(sources []netip.AddrPort, packets []*buf.Buffer)
+	OnPacket        func(source Endpoint, packet *buf.Buffer)
+	OnPackets       func(sources []Endpoint, packets []*buf.Buffer)
 	OnSocketError   func(ctx context.Context, err error)
-	SendFunc        func(destination netip.AddrPort, packets []*buf.Buffer) error
-	PortsFunc       func() (v4, v6 uint16)
+}
+
+// Endpoint is a remote address and the relayed address it is reached from, if any.
+type Endpoint struct {
+	Address netip.AddrPort
+	Relay   *turn.Client
 }
 
 type muxBinding struct {
@@ -81,7 +87,9 @@ type Mux struct {
 	readOptions N.ReadWaitOptions
 
 	bindAccess sync.Mutex
+	port       uint16
 	active     atomic.Pointer[muxBinding]
+	relays     *turn.Pool
 	generation atomic.Uint64
 	readers    sync.WaitGroup
 	probes     sync.WaitGroup
@@ -110,15 +118,11 @@ func NewMux(options MuxOptions) *Mux {
 	if options.STUNCacheTTL <= 0 {
 		options.STUNCacheTTL = DefaultSTUNCacheTTL
 	}
-	mtu := max(1500, options.MTU)
-	if options.MTU == 0 {
-		mtu = max(1500, control.DefaultMTU+wireguard.HeaderSize+wireguard.Tailroom)
-	}
 	probeCtx, probeCancel := context.WithCancel(context.Background())
-	return &Mux{
+	mux := &Mux{
 		options: options,
 		readOptions: N.ReadWaitOptions{
-			MTU:           mtu,
+			MTU:           max(1500, options.MTU),
 			FrontHeadroom: max(0, options.InboundHeadroom-wireguard.HeaderSize),
 		},
 		probeCtx:    probeCtx,
@@ -131,6 +135,14 @@ func NewMux(options MuxOptions) *Mux {
 		byTxID:      make(map[[12]byte]*Agent),
 		byRemote:    make(map[netip.AddrPort][]*Agent),
 	}
+	mux.relays = turn.NewPool(turn.Options{
+		Logger:        options.Logger,
+		Service:       options.Relay,
+		MTU:           mux.readOptions.MTU,
+		FrontHeadroom: mux.readOptions.FrontHeadroom,
+		OnPacket:      mux.receiveRelayed,
+	})
+	return mux
 }
 
 func (m *Mux) Start(ctx context.Context) error {
@@ -144,14 +156,10 @@ func (m *Mux) Rebind(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	var previousPort uint16
-	if prev := m.active.Load(); prev != nil {
-		previousPort = cmp.Or(prev.sockets[0].LocalPort(), prev.sockets[1].LocalPort())
-	}
 	m.unbindLocked()
 
 	bindCtx, cancel := context.WithCancel(ctx)
-	sockets, err := m.openSockets(bindCtx, previousPort)
+	sockets, err := m.options.Path.Listen(bindCtx, m.options.Logger, m.options.ListenPort, m.port, m.readOptions)
 	if err != nil {
 		cancel()
 		return err
@@ -165,6 +173,7 @@ func (m *Mux) Rebind(ctx context.Context) error {
 		generation: gen,
 	}
 	m.active.Store(b)
+	m.port = m.LocalPort()
 	m.ForgetMappings()
 	for _, socket := range sockets {
 		if socket != nil {
@@ -181,32 +190,6 @@ func (m *Mux) resetProbes() {
 		m.probesClosed = false
 	}
 	m.stunAccess.Unlock()
-}
-
-func (m *Mux) openSockets(ctx context.Context, previousPort uint16) ([2]*udp.Socket, error) {
-	if m.options.Detour != nil {
-		var pair [2]*udp.Socket
-		for i, addr := range []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()} {
-			conn, err := m.options.Detour.ListenPacket(ctx, M.SocksaddrFrom(addr, 0))
-			if err != nil {
-				for _, s := range pair {
-					if s != nil {
-						s.Close()
-					}
-				}
-				return [2]*udp.Socket{}, E.Cause(err, "listen detour UDP")
-			}
-			pair[i] = udp.NewDetourSocket(conn, m.readOptions)
-		}
-		return pair, nil
-	}
-	if m.options.ListenPort == 0 && previousPort != 0 {
-		pair, err := udp.ListenPair(ctx, m.options.Listener, m.options.Logger, previousPort, m.readOptions, false)
-		if err == nil {
-			return pair, nil
-		}
-	}
-	return udp.ListenPair(ctx, m.options.Listener, m.options.Logger, m.options.ListenPort, m.readOptions, true)
 }
 
 func (m *Mux) unbindLocked() {
@@ -238,16 +221,17 @@ func (m *Mux) Close() error {
 	if cancel != nil {
 		cancel()
 	}
+	m.relays.Close()
 	m.readers.Wait()
 	m.probes.Wait()
 	return nil
 }
 
+func (m *Mux) ResetRelays() {
+	m.relays.Reset()
+}
+
 func (m *Mux) HasSockets() (v4, v6 bool) {
-	if m.options.PortsFunc != nil {
-		p4, p6 := m.options.PortsFunc()
-		return p4 != 0, p6 != 0
-	}
 	b := m.active.Load()
 	if b == nil {
 		return false, false
@@ -256,9 +240,6 @@ func (m *Mux) HasSockets() (v4, v6 bool) {
 }
 
 func (m *Mux) LocalPorts() (v4, v6 uint16) {
-	if m.options.PortsFunc != nil {
-		return m.options.PortsFunc()
-	}
 	b := m.active.Load()
 	if b == nil {
 		return 0, 0
@@ -269,6 +250,38 @@ func (m *Mux) LocalPorts() (v4, v6 uint16) {
 func (m *Mux) LocalPort() uint16 {
 	v4, v6 := m.LocalPorts()
 	return cmp.Or(v4, v6)
+}
+
+func (m *Mux) Socket4() *udp.Socket {
+	b := m.active.Load()
+	if b == nil {
+		return nil
+	}
+	return b.sockets[0]
+}
+
+func (m *Mux) hostEndpoints(ctx context.Context, overlayPrefixes []netip.Prefix, disableIPv6 bool) ([]netip.AddrPort, error) {
+	b := m.active.Load()
+	if b == nil || m.options.Path.IsDetour() {
+		return nil, nil
+	}
+	interfaces, err := m.options.Network.Interfaces(ctx)
+	if err != nil {
+		return nil, E.Cause(err, "list interfaces")
+	}
+	var endpoints []netip.AddrPort
+	for _, address := range GatherHostAddresses(HostAddressOptions{
+		Interfaces:      interfaces,
+		OverlayPrefixes: overlayPrefixes,
+		DisableIPv6:     disableIPv6,
+	}) {
+		for _, socket := range b.sockets {
+			if socket.Receives(address) {
+				endpoints = append(endpoints, netip.AddrPortFrom(address, socket.LocalPort()))
+			}
+		}
+	}
+	return endpoints, nil
 }
 
 func (m *Mux) SetOverlayPrefixes(prefixes []netip.Prefix) {
@@ -289,11 +302,11 @@ func (m *Mux) isOverlay(addr netip.Addr) bool {
 	return false
 }
 
-func (m *Mux) Send(destination netip.AddrPort, packets []*buf.Buffer) error {
+func (m *Mux) Send(endpoint Endpoint, packets []*buf.Buffer) error {
 	if len(packets) == 0 {
 		return nil
 	}
-	destination = netip.AddrPortFrom(destination.Addr().Unmap(), destination.Port())
+	destination := netip.AddrPortFrom(endpoint.Address.Addr().Unmap(), endpoint.Address.Port())
 	if !destination.IsValid() || destination.Port() == 0 {
 		buf.ReleaseMulti(packets)
 		return E.New("invalid UDP destination")
@@ -302,8 +315,8 @@ func (m *Mux) Send(destination netip.AddrPort, packets []*buf.Buffer) error {
 		buf.ReleaseMulti(packets)
 		return E.New("refusing UDP write to overlay address ", destination)
 	}
-	if m.options.SendFunc != nil {
-		return m.options.SendFunc(destination, packets)
+	if endpoint.Relay != nil {
+		return endpoint.Relay.WritePackets(packets, destination)
 	}
 	b := m.active.Load()
 	if b == nil {
@@ -322,18 +335,19 @@ func (m *Mux) Send(destination netip.AddrPort, packets []*buf.Buffer) error {
 	return socket.WritePackets(packets, M.SocksaddrFromNetIP(destination))
 }
 
-func (m *Mux) SendBytes(destination netip.AddrPort, payload []byte) error {
-	packet := buf.NewSize(len(payload))
+func (m *Mux) SendBytes(endpoint Endpoint, payload []byte) error {
+	packet := buf.NewSize(turn.PacketFrontHeadroom + len(payload) + turn.PacketRearHeadroom)
+	packet.Resize(turn.PacketFrontHeadroom, 0)
 	packet.Write(payload)
-	return m.Send(destination, []*buf.Buffer{packet})
+	return m.Send(endpoint, []*buf.Buffer{packet})
 }
 
 func (m *Mux) readLoop(b *muxBinding, socket *udp.Socket) {
 	var dataPackets []*buf.Buffer
-	var dataSources []netip.AddrPort
+	var dataSources []Endpoint
 	if m.options.OnPackets != nil {
 		dataPackets = make([]*buf.Buffer, 0, bufio.DefaultPacketReadBatchSize)
-		dataSources = make([]netip.AddrPort, 0, bufio.DefaultPacketReadBatchSize)
+		dataSources = make([]Endpoint, 0, bufio.DefaultPacketReadBatchSize)
 	}
 	for {
 		packets, sources, err := socket.ReadPackets()
@@ -352,8 +366,8 @@ func (m *Mux) readLoop(b *muxBinding, socket *udp.Socket) {
 			return
 		}
 		for i, packet := range packets {
-			source := sources[i].Unwrap().AddrPort()
-			source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
+			address := sources[i].Unwrap().AddrPort()
+			source := Endpoint{Address: netip.AddrPortFrom(address.Addr().Unmap(), address.Port())}
 			if IsSTUN(packet.Bytes()) {
 				m.HandleSTUN(source, packet.Bytes())
 				packet.Release()
@@ -378,9 +392,23 @@ func (m *Mux) readLoop(b *muxBinding, socket *udp.Socket) {
 	}
 }
 
-func (m *Mux) HandleSTUN(source netip.AddrPort, packet []byte) {
-	source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
-	if !source.IsValid() || m.isOverlay(source.Addr()) {
+func (m *Mux) receiveRelayed(client *turn.Client, address netip.AddrPort, packet *buf.Buffer) {
+	source := Endpoint{Address: address, Relay: client}
+	switch {
+	case IsSTUN(packet.Bytes()):
+		m.HandleSTUN(source, packet.Bytes())
+		packet.Release()
+	case m.options.OnPackets != nil:
+		m.options.OnPackets([]Endpoint{source}, []*buf.Buffer{packet})
+	case m.options.OnPacket != nil:
+		m.options.OnPacket(source, packet)
+	default:
+		packet.Release()
+	}
+}
+
+func (m *Mux) HandleSTUN(source Endpoint, packet []byte) {
+	if !source.Address.IsValid() || m.isOverlay(source.Address.Addr()) {
 		return
 	}
 	raw := bytes.Clone(packet)
@@ -400,7 +428,7 @@ func (m *Mux) HandleSTUN(source netip.AddrPort, packet []byte) {
 	}
 }
 
-func (m *Mux) routeSTUN(source netip.AddrPort, msg STUNMessage) *Agent {
+func (m *Mux) routeSTUN(source Endpoint, msg STUNMessage) *Agent {
 	m.routeAccess.RLock()
 	defer m.routeAccess.RUnlock()
 	if msg.Type == STUNBindingSuccess || msg.Type == STUNBindingError {
@@ -421,7 +449,7 @@ func (m *Mux) routeSTUN(source netip.AddrPort, msg STUNMessage) *Agent {
 			return agent
 		}
 	}
-	if agents := m.byRemote[source]; len(agents) == 1 {
+	if agents := m.byRemote[source.Address]; len(agents) == 1 {
 		return agents[0]
 	}
 	return nil
@@ -591,7 +619,7 @@ func (m *Mux) runSTUNProbe(parentCtx context.Context, server netip.AddrPort, ent
 			Type:          STUNBindingRequest,
 			TransactionID: txID,
 		}, "", false)
-		if err := m.SendBytes(server, request); err != nil {
+		if err := m.SendBytes(Endpoint{Address: server}, request); err != nil {
 			entry.finish(netip.AddrPort{}, 0, E.Cause(err, "send STUN request to ", server))
 			return
 		}
@@ -618,10 +646,10 @@ func (m *Mux) runSTUNProbe(parentCtx context.Context, server netip.AddrPort, ent
 	}
 }
 
-func (m *Mux) handleSTUNProbeResponse(source netip.AddrPort, msg STUNMessage) bool {
+func (m *Mux) handleSTUNProbeResponse(source Endpoint, msg STUNMessage) bool {
 	m.stunAccess.Lock()
 	pending, ok := m.stunPending[msg.TransactionID]
-	if !ok || pending.server != source {
+	if !ok || source != (Endpoint{Address: pending.server}) {
 		m.stunAccess.Unlock()
 		return false
 	}

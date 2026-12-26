@@ -7,10 +7,11 @@ require (
 	github.com/gaissmai/bart v0.29.0
 	github.com/huin/goupnp v1.3.0
 	github.com/miekg/dns v1.1.72
+	github.com/pion/dtls/v3 v3.1.5
 	github.com/sagernet/quic-go v0.66.0-sing-box-mod.1.0.20261130042949-65dfae751cb1
 	github.com/sagernet/sing v0.9.7-0.20261221092956-36ef201ba833
 	github.com/sagernet/sing-tun v0.9.7-0.20261222125858-302c4921e72c
-	github.com/sagernet/sing-wireguard v0.0.0-20261224114454-d60b035e83bc
+	github.com/sagernet/sing-wireguard v0.0.0-20261227153227-385ffb9988da
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.63.0
@@ -30,6 +31,8 @@ require (
 	github.com/mdlayher/netlink v1.11.2 // indirect
 	github.com/mdlayher/socket v0.6.0 // indirect
 	github.com/metacubex/utls v1.8.7 // indirect
+	github.com/pion/logging v0.2.4 // indirect
+	github.com/pion/transport/v4 v4.0.2 // indirect
 	github.com/sagernet/fswatch v0.1.2 // indirect
 	github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.1 // indirect
 	github.com/sagernet/netlink v0.0.0-20261125120807-b006b90aa077 // indirect

@@ -21,19 +21,15 @@ var excludedInterfacePrefixes = []string{
 }
 
 type HostAddressOptions struct {
-	Finder          C.InterfaceFinder
+	Interfaces      []C.Interface
 	OverlayPrefixes []netip.Prefix
 	DisableIPv6     bool
 }
 
 func GatherHostAddresses(options HostAddressOptions) []netip.Addr {
-	if options.Finder == nil {
-		return nil
-	}
-	interfaces := options.Finder.Interfaces()
 	var addresses []netip.Addr
-	for i := range interfaces {
-		iface := &interfaces[i]
+	for i := range options.Interfaces {
+		iface := &options.Interfaces[i]
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}

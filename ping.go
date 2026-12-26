@@ -15,9 +15,17 @@ type PingResult struct {
 }
 
 func (c *Client) Ping(ctx context.Context, publicKey key.Public) (PingResult, error) {
+	ctx, cancel, err := c.ActiveContext(ctx)
+	if err != nil {
+		return PingResult{}, err
+	}
+	defer cancel()
 	var waited bool
 	for {
-		current := c.current.Load()
+		if ctx.Err() != nil {
+			return PingResult{}, ctx.Err()
+		}
+		current := c.published()
 		if current.session == nil {
 			return PingResult{}, ErrNotReady
 		}
@@ -37,6 +45,9 @@ func (c *Client) Ping(ctx context.Context, publicKey key.Public) (PingResult, er
 		}
 		if waited {
 			_, _ = current.session.Ping(ctx, address)
+			if ctx.Err() != nil {
+				return PingResult{}, ctx.Err()
+			}
 		}
 		latency, err := current.session.Ping(ctx, address)
 		if err != nil {

@@ -24,7 +24,7 @@ const (
 )
 
 type CallbackHandler interface {
-	OnNewPSKReady(remote key.Public, gen uint64, psk PSK, rotation bool) error
+	OnNewPSKReady(remote key.Public, psk PSK) error
 	OnPSKDowngraded(remote key.Public, fallback PSK) error
 	OnRekeyFailed(remote key.Public) error
 }

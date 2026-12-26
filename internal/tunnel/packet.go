@@ -166,20 +166,11 @@ func (p *packet) embeddedPacket() (packet, bool) {
 	default:
 		return packet{}, false
 	}
-	if original.continuation || len(original.transport) < header.ICMPv4MinimumErrorPayloadSize {
+	if original.continuation || original.protocol != protoTCP && original.protocol != protoUDP || len(original.transport) < header.ICMPv4MinimumErrorPayloadSize {
 		return packet{}, false
 	}
-	var sourcePort, destinationPort uint16
-	switch original.protocol {
-	case protoTCP, protoUDP:
-		sourcePort = binary.BigEndian.Uint16(original.transport)
-		destinationPort = binary.BigEndian.Uint16(original.transport[2:])
-	case protoICMPv4, protoICMPv6:
-		original.icmpType = original.transport[0]
-		original.icmpIdent = binary.BigEndian.Uint16(original.transport[4:])
-	}
-	original.source = netip.AddrPortFrom(original.network.SourceAddr().Unmap(), sourcePort)
-	original.destination = netip.AddrPortFrom(original.network.DestinationAddr().Unmap(), destinationPort)
+	original.source = netip.AddrPortFrom(original.network.SourceAddr().Unmap(), binary.BigEndian.Uint16(original.transport))
+	original.destination = netip.AddrPortFrom(original.network.DestinationAddr().Unmap(), binary.BigEndian.Uint16(original.transport[2:]))
 	return original, true
 }
 
@@ -211,7 +202,7 @@ func (p *packet) clampMSS(mtu uint16) {
 	header.TCP(p.transport).ClampMSS(maxMSS)
 }
 
-func (p *packet) isSpecialICMP() bool {
+func (p *packet) isICMPError() bool {
 	switch p.protocol {
 	case protoICMPv4:
 		switch header.ICMPv4Type(p.icmpType) {

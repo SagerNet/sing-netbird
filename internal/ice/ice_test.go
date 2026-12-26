@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -15,57 +14,13 @@ import (
 	"github.com/sagernet/sing-netbird/control"
 	"github.com/sagernet/sing-netbird/internal/ice"
 	"github.com/sagernet/sing-netbird/internal/portmap"
+	"github.com/sagernet/sing-netbird/internal/underlaytest"
 	"github.com/sagernet/sing-netbird/key"
-	"github.com/sagernet/sing-wireguard"
+	wireguard "github.com/sagernet/sing-wireguard"
 	"github.com/sagernet/sing/common/buf"
 	C "github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
-	"github.com/sagernet/sing/common/x/list"
 )
-
-type stubFinder struct {
-	ifaces []C.Interface
-}
-
-func (f *stubFinder) Update() error { return nil }
-func (f *stubFinder) Interfaces() []C.Interface {
-	return f.ifaces
-}
-
-func (f *stubFinder) ByName(name string) (*C.Interface, error) {
-	for i := range f.ifaces {
-		if f.ifaces[i].Name == name {
-			return &f.ifaces[i], nil
-		}
-	}
-	return nil, io.EOF
-}
-
-func (f *stubFinder) ByIndex(index int) (*C.Interface, error) {
-	for i := range f.ifaces {
-		if f.ifaces[i].Index == index {
-			return &f.ifaces[i], nil
-		}
-	}
-	return nil, io.EOF
-}
-
-func (f *stubFinder) ByAddr(addr netip.Addr) (*C.Interface, error) {
-	for i := range f.ifaces {
-		for _, p := range f.ifaces[i].Addresses {
-			if p.Contains(addr) {
-				return &f.ifaces[i], nil
-			}
-		}
-	}
-	return nil, io.EOF
-}
-
-func (f *stubFinder) RegisterInterfaceUpdateCallback(C.InterfaceUpdateCallback) *list.Element[C.InterfaceUpdateCallback] {
-	return nil
-}
-
-func (f *stubFinder) UnregisterInterfaceUpdateCallback(*list.Element[C.InterfaceUpdateCallback]) {}
 
 func TestSTUNCodecAndNetBirdTrailingAttr(t *testing.T) {
 	t.Parallel()
@@ -268,47 +223,45 @@ func TestCandidateCodecAndSynthesis(t *testing.T) {
 func TestGatherHostAddressesAndSTUNParsing(t *testing.T) {
 	t.Parallel()
 
-	finder := &stubFinder{
-		ifaces: []C.Interface{
-			{
-				Name:      "lo0",
-				Flags:     net.FlagUp | net.FlagLoopback,
-				Addresses: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/8")},
+	interfaces := []C.Interface{
+		{
+			Name:      "lo0",
+			Flags:     net.FlagUp | net.FlagLoopback,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/8")},
+		},
+		{
+			Name:      "eth0",
+			Flags:     0, // down
+			Addresses: []netip.Prefix{netip.MustParsePrefix("192.168.1.2/24")},
+		},
+		{
+			Name:      "docker0",
+			Flags:     net.FlagUp,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("172.17.0.1/16")},
+		},
+		{
+			Name:  "netbird0",
+			Flags: net.FlagUp | net.FlagPointToPoint,
+			Addresses: []netip.Prefix{
+				netip.MustParsePrefix("100.64.0.5/16"),
+				netip.MustParsePrefix("192.0.2.99/32"), // secondary on overlay iface must be skipped too
 			},
-			{
-				Name:      "eth0",
-				Flags:     0, // down
-				Addresses: []netip.Prefix{netip.MustParsePrefix("192.168.1.2/24")},
-			},
-			{
-				Name:      "docker0",
-				Flags:     net.FlagUp,
-				Addresses: []netip.Prefix{netip.MustParsePrefix("172.17.0.1/16")},
-			},
-			{
-				Name:  "netbird0",
-				Flags: net.FlagUp | net.FlagPointToPoint,
-				Addresses: []netip.Prefix{
-					netip.MustParsePrefix("100.64.0.5/16"),
-					netip.MustParsePrefix("192.0.2.99/32"), // secondary on overlay iface must be skipped too
-				},
-			},
-			{
-				Name:  "en0",
-				Flags: net.FlagUp | net.FlagBroadcast,
-				Addresses: []netip.Prefix{
-					netip.MustParsePrefix("192.168.10.10/24"),
-					netip.MustParsePrefix("169.254.1.2/16"),
-					netip.MustParsePrefix("fe80::1/64"),
-					netip.MustParsePrefix("fec0::1/64"),
-					netip.MustParsePrefix("2001:db8::10/64"),
-				},
+		},
+		{
+			Name:  "en0",
+			Flags: net.FlagUp | net.FlagBroadcast,
+			Addresses: []netip.Prefix{
+				netip.MustParsePrefix("192.168.10.10/24"),
+				netip.MustParsePrefix("169.254.1.2/16"),
+				netip.MustParsePrefix("fe80::1/64"),
+				netip.MustParsePrefix("fec0::1/64"),
+				netip.MustParsePrefix("2001:db8::10/64"),
 			},
 		},
 	}
 
 	addrs := ice.GatherHostAddresses(ice.HostAddressOptions{
-		Finder:          finder,
+		Interfaces:      interfaces,
 		OverlayPrefixes: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/16")},
 	})
 	if len(addrs) != 2 || addrs[0] != netip.MustParseAddr("192.168.10.10") || addrs[1] != netip.MustParseAddr("2001:db8::10") {
@@ -316,7 +269,7 @@ func TestGatherHostAddressesAndSTUNParsing(t *testing.T) {
 	}
 
 	v4Only := ice.GatherHostAddresses(ice.HostAddressOptions{
-		Finder:          finder,
+		Interfaces:      interfaces,
 		OverlayPrefixes: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/16")},
 		DisableIPv6:     true,
 	})
@@ -387,10 +340,11 @@ func TestMuxSTUNCacheAndWireGuardDemux(t *testing.T) {
 	receivedWG := make(chan *buf.Buffer, 4)
 
 	mux := ice.NewMux(ice.MuxOptions{
+		Network:         underlaytest.System().Peer.Network,
 		Logger:          logger.NOP(),
 		InboundHeadroom: inboundHeadroom,
 		OverlayPrefixes: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/16")},
-		OnPacket: func(source netip.AddrPort, packet *buf.Buffer) {
+		OnPacket: func(source ice.Endpoint, packet *buf.Buffer) {
 			receivedWG <- packet
 		},
 	})
@@ -437,7 +391,7 @@ func TestMuxSTUNCacheAndWireGuardDemux(t *testing.T) {
 	}
 
 	// Overlay writes must be refused.
-	if err := mux.SendBytes(netip.MustParseAddrPort("100.64.0.9:51820"), []byte("nope")); err == nil {
+	if err := mux.SendBytes(ice.Endpoint{Address: netip.MustParseAddrPort("100.64.0.9:51820")}, []byte("nope")); err == nil {
 		t.Fatal("expected overlay write to be rejected")
 	}
 
@@ -470,15 +424,6 @@ func TestMuxSTUNCacheAndWireGuardDemux(t *testing.T) {
 	}
 }
 
-func hostInterfaceFinder(t *testing.T) C.InterfaceFinder {
-	t.Helper()
-	finder := C.NewDefaultInterfaceFinder()
-	if err := finder.Update(); err != nil {
-		t.Fatal(err)
-	}
-	return finder
-}
-
 func makeLoopbackCandidate(id string, addr netip.AddrPort, typ ice.CandidateType, prio uint32) ice.Candidate {
 	return ice.Candidate{
 		ID:        id,
@@ -497,10 +442,11 @@ func TestEndToEndICEOverSharedUDPSockets(t *testing.T) {
 	defer cancel()
 
 	var wgReceivedB atomic.Int32
-	muxA := ice.NewMux(ice.MuxOptions{Logger: logger.NOP()})
+	muxA := ice.NewMux(ice.MuxOptions{Network: underlaytest.System().Peer.Network, Logger: logger.NOP()})
 	muxB := ice.NewMux(ice.MuxOptions{
-		Logger: logger.NOP(),
-		OnPacket: func(_ netip.AddrPort, packet *buf.Buffer) {
+		Network: underlaytest.System().Peer.Network,
+		Logger:  logger.NOP(),
+		OnPacket: func(_ ice.Endpoint, packet *buf.Buffer) {
 			if len(packet.Bytes()) >= 32 && packet.Bytes()[0] == 4 {
 				wgReceivedB.Add(1)
 			}
@@ -541,7 +487,6 @@ func TestEndToEndICEOverSharedUDPSockets(t *testing.T) {
 		RemoteKey:              keyB,
 		LocalCredentials:       credsA,
 		RemoteCredentials:      credsB,
-		InterfaceFinder:        hostInterfaceFinder(t),
 		CheckInterval:          30 * time.Millisecond,
 		KeepaliveInterval:      60 * time.Millisecond,
 		DisconnectedTimeout:    2 * time.Second,
@@ -553,7 +498,7 @@ func TestEndToEndICEOverSharedUDPSockets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAgent A: %v", err)
 	}
-	defer agentA.Close()
+	defer closeAgent(agentA)
 
 	agentB, err := ice.NewAgent(ice.AgentConfig{
 		OnSelectedPair:         selectedAgentB.notify,
@@ -562,7 +507,6 @@ func TestEndToEndICEOverSharedUDPSockets(t *testing.T) {
 		RemoteKey:              keyA,
 		LocalCredentials:       credsB,
 		RemoteCredentials:      credsA,
-		InterfaceFinder:        hostInterfaceFinder(t),
 		CheckInterval:          30 * time.Millisecond,
 		KeepaliveInterval:      60 * time.Millisecond,
 		DisconnectedTimeout:    2 * time.Second,
@@ -574,7 +518,7 @@ func TestEndToEndICEOverSharedUDPSockets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewAgent B: %v", err)
 	}
-	defer agentB.Close()
+	defer closeAgent(agentB)
 
 	if err := agentA.Start(ctx); err != nil {
 		t.Fatalf("agentA.Start: %v", err)
@@ -611,7 +555,7 @@ func TestEndToEndICEOverSharedUDPSockets(t *testing.T) {
 
 	wgPkt := make([]byte, 48)
 	wgPkt[0] = 4
-	if err := muxA.SendBytes(pairA.Remote.Address, wgPkt); err != nil {
+	if err := muxA.SendBytes(pairA.Endpoint(), wgPkt); err != nil {
 		t.Fatalf("SendBytes WireGuard data: %v", err)
 	}
 	deadline := time.Now().Add(time.Second)
@@ -631,8 +575,8 @@ func TestICERoleConflictAndLiteAndSwitching(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		muxA := ice.NewMux(ice.MuxOptions{Logger: logger.NOP()})
-		muxB := ice.NewMux(ice.MuxOptions{Logger: logger.NOP()})
+		muxA := ice.NewMux(ice.MuxOptions{Network: underlaytest.System().Peer.Network, Logger: logger.NOP()})
+		muxB := ice.NewMux(ice.MuxOptions{Network: underlaytest.System().Peer.Network, Logger: logger.NOP()})
 		if err := muxA.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -659,26 +603,24 @@ func TestICERoleConflictAndLiteAndSwitching(t *testing.T) {
 			Controlling:            &bothControlling,
 			LocalCredentials:       credsA,
 			RemoteCredentials:      credsB,
-			InterfaceFinder:        hostInterfaceFinder(t),
 			CheckInterval:          30 * time.Millisecond,
 			HostAcceptanceMinWait:  &zeroWait,
 			SrflxAcceptanceMinWait: &zeroWait,
 			PrflxAcceptanceMinWait: &zeroWait,
 		})
-		defer agentA.Close()
+		defer closeAgent(agentA)
 		agentB, _ := ice.NewAgent(ice.AgentConfig{
 			OnSelectedPair:         selectedAgentB.notify,
 			Mux:                    muxB,
 			Controlling:            &bothControlling,
 			LocalCredentials:       credsB,
 			RemoteCredentials:      credsA,
-			InterfaceFinder:        hostInterfaceFinder(t),
 			CheckInterval:          30 * time.Millisecond,
 			HostAcceptanceMinWait:  &zeroWait,
 			SrflxAcceptanceMinWait: &zeroWait,
 			PrflxAcceptanceMinWait: &zeroWait,
 		})
-		defer agentB.Close()
+		defer closeAgent(agentB)
 
 		agentA.Start(ctx)
 		agentB.Start(ctx)
@@ -698,8 +640,8 @@ func TestICERoleConflictAndLiteAndSwitching(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		muxA := ice.NewMux(ice.MuxOptions{Logger: logger.NOP()})
-		muxB := ice.NewMux(ice.MuxOptions{Logger: logger.NOP()})
+		muxA := ice.NewMux(ice.MuxOptions{Network: underlaytest.System().Peer.Network, Logger: logger.NOP()})
+		muxB := ice.NewMux(ice.MuxOptions{Network: underlaytest.System().Peer.Network, Logger: logger.NOP()})
 		if err := muxA.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -725,11 +667,10 @@ func TestICERoleConflictAndLiteAndSwitching(t *testing.T) {
 			Controlling:           &controlling,
 			LocalCredentials:      credsA,
 			RemoteCredentials:     credsB,
-			InterfaceFinder:       hostInterfaceFinder(t),
 			CheckInterval:         30 * time.Millisecond,
 			HostAcceptanceMinWait: &zeroWait,
 		})
-		defer fullA.Close()
+		defer closeAgent(fullA)
 		liteB, _ := ice.NewAgent(ice.AgentConfig{
 			OnSelectedPair:    selectedLiteB.notify,
 			Mux:               muxB,
@@ -737,10 +678,9 @@ func TestICERoleConflictAndLiteAndSwitching(t *testing.T) {
 			Lite:              true,
 			LocalCredentials:  credsB,
 			RemoteCredentials: credsA,
-			InterfaceFinder:   hostInterfaceFinder(t),
 			CheckInterval:     30 * time.Millisecond,
 		})
-		defer liteB.Close()
+		defer closeAgent(liteB)
 
 		fullA.Start(ctx)
 		liteB.Start(ctx)
@@ -759,9 +699,9 @@ func TestICERoleConflictAndLiteAndSwitching(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		muxA := ice.NewMux(ice.MuxOptions{Logger: logger.NOP()})
-		muxB1 := ice.NewMux(ice.MuxOptions{Logger: logger.NOP()})
-		muxB2 := ice.NewMux(ice.MuxOptions{Logger: logger.NOP()})
+		muxA := ice.NewMux(ice.MuxOptions{Network: underlaytest.System().Peer.Network, Logger: logger.NOP()})
+		muxB1 := ice.NewMux(ice.MuxOptions{Network: underlaytest.System().Peer.Network, Logger: logger.NOP()})
+		muxB2 := ice.NewMux(ice.MuxOptions{Network: underlaytest.System().Peer.Network, Logger: logger.NOP()})
 		if err := muxA.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -796,7 +736,6 @@ func TestICERoleConflictAndLiteAndSwitching(t *testing.T) {
 			Controlling:            &controlling,
 			LocalCredentials:       credsA,
 			RemoteCredentials:      credsB,
-			InterfaceFinder:        hostInterfaceFinder(t),
 			CheckInterval:          30 * time.Millisecond,
 			HostAcceptanceMinWait:  &zeroWait,
 			SrflxAcceptanceMinWait: &zeroWait,
@@ -804,7 +743,7 @@ func TestICERoleConflictAndLiteAndSwitching(t *testing.T) {
 				switchedCh <- pair
 			},
 		})
-		defer agentA.Close()
+		defer closeAgent(agentA)
 
 		// Two controlled agents sharing credentials on muxB1 (srflx) and muxB2 (host).
 		agentB1, _ := ice.NewAgent(ice.AgentConfig{
@@ -812,19 +751,17 @@ func TestICERoleConflictAndLiteAndSwitching(t *testing.T) {
 			Controlling:       &controlled,
 			LocalCredentials:  credsB,
 			RemoteCredentials: credsA,
-			InterfaceFinder:   hostInterfaceFinder(t),
 			CheckInterval:     30 * time.Millisecond,
 		})
-		defer agentB1.Close()
+		defer closeAgent(agentB1)
 		agentB2, _ := ice.NewAgent(ice.AgentConfig{
 			Mux:               muxB2,
 			Controlling:       &controlled,
 			LocalCredentials:  credsB,
 			RemoteCredentials: credsA,
-			InterfaceFinder:   hostInterfaceFinder(t),
 			CheckInterval:     30 * time.Millisecond,
 		})
-		defer agentB2.Close()
+		defer closeAgent(agentB2)
 
 		agentA.Start(ctx)
 		agentB1.Start(ctx)
@@ -850,6 +787,11 @@ func TestICERoleConflictAndLiteAndSwitching(t *testing.T) {
 			t.Fatal("timed out waiting for switch to higher-priority host candidate")
 		}
 	})
+}
+
+func closeAgent(agent *ice.Agent) {
+	agent.Close()
+	agent.Wait()
 }
 
 type selectedPairs chan ice.CandidatePair
@@ -902,7 +844,7 @@ func TestPeerSessionRestartSemantics(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	mux := ice.NewMux(ice.MuxOptions{Logger: logger.NOP()})
+	mux := ice.NewMux(ice.MuxOptions{Network: underlaytest.System().Peer.Network, Logger: logger.NOP()})
 	if err := mux.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -995,8 +937,8 @@ func TestAgentLivenessDisconnectedFailedAndCloseFromCallback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	muxA := ice.NewMux(ice.MuxOptions{Logger: logger.NOP()})
-	muxB := ice.NewMux(ice.MuxOptions{Logger: logger.NOP()})
+	muxA := ice.NewMux(ice.MuxOptions{Network: underlaytest.System().Peer.Network, Logger: logger.NOP()})
+	muxB := ice.NewMux(ice.MuxOptions{Network: underlaytest.System().Peer.Network, Logger: logger.NOP()})
 	if err := muxA.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1027,7 +969,6 @@ func TestAgentLivenessDisconnectedFailedAndCloseFromCallback(t *testing.T) {
 		Controlling:           &controlling,
 		LocalCredentials:      credsA,
 		RemoteCredentials:     credsB,
-		InterfaceFinder:       hostInterfaceFinder(t),
 		CheckInterval:         25 * time.Millisecond,
 		KeepaliveInterval:     40 * time.Millisecond,
 		DisconnectedTimeout:   120 * time.Millisecond,
@@ -1044,7 +985,7 @@ func TestAgentLivenessDisconnectedFailedAndCloseFromCallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer agentA.Close()
+	defer closeAgent(agentA)
 
 	agentB, err := ice.NewAgent(ice.AgentConfig{
 		OnSelectedPair:        selectedAgentB.notify,
@@ -1052,7 +993,6 @@ func TestAgentLivenessDisconnectedFailedAndCloseFromCallback(t *testing.T) {
 		Controlling:           &controlled,
 		LocalCredentials:      credsB,
 		RemoteCredentials:     credsA,
-		InterfaceFinder:       hostInterfaceFinder(t),
 		CheckInterval:         25 * time.Millisecond,
 		KeepaliveInterval:     40 * time.Millisecond,
 		DisconnectedTimeout:   2 * time.Second,
@@ -1080,7 +1020,7 @@ func TestAgentLivenessDisconnectedFailedAndCloseFromCallback(t *testing.T) {
 	}
 
 	// Shut down peer B so consent keepalives stop receiving responses.
-	agentB.Close()
+	closeAgent(agentB)
 	muxB.Close()
 
 	var sawDisconnected, sawFailed bool
@@ -1112,7 +1052,7 @@ func TestAgentSrflxGatherAndPortForwardedInjection(t *testing.T) {
 	stunAddr, _, stopSTUN := startMockSTUNServer(t, mapped)
 	defer stopSTUN()
 
-	mux := ice.NewMux(ice.MuxOptions{Logger: logger.NOP()})
+	mux := ice.NewMux(ice.MuxOptions{Network: underlaytest.System().Peer.Network, Logger: logger.NOP()})
 	if err := mux.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1143,7 +1083,7 @@ func TestAgentSrflxGatherAndPortForwardedInjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer agent.Close()
+	defer closeAgent(agent)
 
 	if err := agent.Start(ctx); err != nil {
 		t.Fatal(err)

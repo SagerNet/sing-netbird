@@ -16,11 +16,10 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-netbird/internal/portmap"
+	"github.com/sagernet/sing-netbird/internal/underlaytest"
 	"github.com/sagernet/sing/common/buf"
-	C "github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
-	"github.com/sagernet/sing/common/x/list"
 )
 
 type mockPacketConn struct {
@@ -430,91 +429,6 @@ func TestUPnPConflictAndPermanentLease(t *testing.T) {
 	}
 }
 
-type stubInterfaceFinder struct {
-	ifaces []C.Interface
-}
-
-func (f *stubInterfaceFinder) Update() error { return nil }
-func (f *stubInterfaceFinder) Interfaces() []C.Interface {
-	return f.ifaces
-}
-
-func (f *stubInterfaceFinder) ByName(name string) (*C.Interface, error) {
-	for i := range f.ifaces {
-		if f.ifaces[i].Name == name {
-			return &f.ifaces[i], nil
-		}
-	}
-	return nil, io.EOF
-}
-
-func (f *stubInterfaceFinder) ByIndex(index int) (*C.Interface, error) {
-	for i := range f.ifaces {
-		if f.ifaces[i].Index == index {
-			return &f.ifaces[i], nil
-		}
-	}
-	return nil, io.EOF
-}
-
-func (f *stubInterfaceFinder) ByAddr(addr netip.Addr) (*C.Interface, error) {
-	for i := range f.ifaces {
-		for _, p := range f.ifaces[i].Addresses {
-			if p.Contains(addr) {
-				return &f.ifaces[i], nil
-			}
-		}
-	}
-	return nil, io.EOF
-}
-
-func (f *stubInterfaceFinder) RegisterInterfaceUpdateCallback(C.InterfaceUpdateCallback) *list.Element[C.InterfaceUpdateCallback] {
-	return nil
-}
-
-func (f *stubInterfaceFinder) UnregisterInterfaceUpdateCallback(*list.Element[C.InterfaceUpdateCallback]) {
-}
-
-func TestResolveConfig(t *testing.T) {
-	t.Parallel()
-
-	finder := &stubInterfaceFinder{
-		ifaces: []C.Interface{
-			{
-				Index:     1,
-				Name:      "lo0",
-				Flags:     net.FlagUp | net.FlagLoopback,
-				Addresses: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/8")},
-			},
-			{
-				Index:     2,
-				Name:      "en0",
-				Flags:     net.FlagUp | net.FlagBroadcast,
-				Addresses: []netip.Prefix{netip.MustParsePrefix("192.168.10.25/24")},
-			},
-		},
-	}
-
-	cfg := portmap.ResolveConfig(finder, 51820, func() netip.Addr {
-		return netip.MustParseAddr("192.168.10.1")
-	})
-	if cfg.Local != netip.MustParseAddrPort("192.168.10.25:51820") || cfg.Gateway != netip.MustParseAddr("192.168.10.1") {
-		t.Fatalf("unexpected resolved config: %+v", cfg)
-	}
-
-	if empty := portmap.ResolveConfig(finder, 0, func() netip.Addr {
-		return netip.MustParseAddr("192.168.10.1")
-	}); empty.Local.IsValid() {
-		t.Fatalf("expected empty config for port 0, got %+v", empty)
-	}
-
-	if v6 := portmap.ResolveConfig(finder, 51820, func() netip.Addr {
-		return netip.MustParseAddr("fe80::1")
-	}); v6.Local.IsValid() {
-		t.Fatalf("expected empty config for IPv6 gateway, got %+v", v6)
-	}
-}
-
 func TestUPnPRejectsOffGatewayLocation(t *testing.T) {
 	t.Parallel()
 
@@ -559,9 +473,7 @@ func TestManagerLifecycle(t *testing.T) {
 
 	changed := make(chan portmap.Mapping, 2)
 	mgr := portmap.NewManager(portmap.ManagerOptions{
-		ListenPacket: func(context.Context, string, netip.AddrPort) (net.PacketConn, error) {
-			return net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-		},
+		Network: underlaytest.System().Peer.Network,
 		OnChange: func(m portmap.Mapping) {
 			changed <- m
 		},

@@ -28,12 +28,12 @@ func Open(ctx context.Context, directory, managementURL string) (*Profile, error
 		},
 	}
 	if directory != "" {
-		s, file, err := openState(ctx, directory)
+		s, err := openState(ctx, directory)
 		if err != nil {
 			return nil, err
 		}
 		p.state = s
-		if existing, ok := file.Profiles[server]; ok && !existing.PrivateKey.IsZero() {
+		if existing, ok := s.file.Profiles[server]; ok && !existing.PrivateKey.IsZero() {
 			p.record = existing
 			p.record.ManagementURL = server
 		}
@@ -122,27 +122,17 @@ func (p *Profile) SetRegistered(email string) error {
 func (p *Profile) Logout() error {
 	p.access.Lock()
 	defer p.access.Unlock()
-	email := p.record.Email
 	p.record = profileRecord{
 		ManagementURL: p.managementURL,
 		PrivateKey:    key.NewPrivate(),
 		AuthKey:       key.NewAuth(),
-		Email:         email,
 	}
-	if p.state == nil {
-		return nil
-	}
-	return p.state.update(func(file *stateFile) {
-		delete(file.Profiles, p.managementURL)
-	})
+	return p.saveLocked()
 }
 
 func (p *Profile) saveLocked() error {
 	if p.state == nil {
 		return nil
 	}
-	record := p.record
-	return p.state.update(func(file *stateFile) {
-		file.Profiles[p.managementURL] = record
-	})
+	return p.state.save(p.record)
 }

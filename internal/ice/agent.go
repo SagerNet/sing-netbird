@@ -6,17 +6,15 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"net/netip"
-	"runtime"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-netbird/control"
 	"github.com/sagernet/sing-netbird/internal/portmap"
+	"github.com/sagernet/sing-netbird/internal/turn"
 	"github.com/sagernet/sing-netbird/key"
-	C "github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
@@ -83,6 +81,7 @@ const (
 	defaultHostAcceptanceMinWait  = time.Duration(0)
 	defaultSrflxAcceptanceMinWait = 500 * time.Millisecond
 	defaultPrflxAcceptanceMinWait = 1000 * time.Millisecond
+	defaultRelayAcceptanceMinWait = 2000 * time.Millisecond
 	defaultSTUNGatherTimeout      = 5 * time.Second
 	defaultMaxBindingRequests     = 7
 	maxBindingRequestTimeout      = 4 * time.Second
@@ -98,6 +97,14 @@ type CandidatePair struct {
 	RTT       time.Duration
 }
 
+func (p CandidatePair) Endpoint() Endpoint {
+	return Endpoint{Address: p.Remote.Address, Relay: p.Local.Relay}
+}
+
+func (p CandidatePair) IsRelayed() bool {
+	return p.Local.Type == CandidateRelay || p.Remote.Type == CandidateRelay
+}
+
 type AgentConfig struct {
 	Mux               *Mux
 	LocalKey          key.Public
@@ -107,11 +114,13 @@ type AgentConfig struct {
 	LocalCredentials  Credentials
 	RemoteCredentials Credentials
 	STUNServers       []control.HostConfig
-	Lookup            func(context.Context, string) ([]netip.Addr, error)
-	InterfaceFinder   C.InterfaceFinder
-	OverlayPrefixes   []netip.Prefix
-	DisableIPv6       bool
-	PortMapping       func() portmap.Mapping
+	TURNServers       []turn.Server
+	// AllowTURN is asked repeatedly until it allows relay candidates on either side.
+	AllowTURN       func(elapsed time.Duration) bool
+	Lookup          func(context.Context, string) ([]netip.Addr, error)
+	OverlayPrefixes []netip.Prefix
+	DisableIPv6     bool
+	PortMapping     func() portmap.Mapping
 
 	CheckInterval          time.Duration
 	KeepaliveInterval      time.Duration
@@ -120,6 +129,7 @@ type AgentConfig struct {
 	HostAcceptanceMinWait  *time.Duration
 	SrflxAcceptanceMinWait *time.Duration
 	PrflxAcceptanceMinWait *time.Duration
+	RelayAcceptanceMinWait *time.Duration
 	STUNGatherTimeout      time.Duration
 	MaxBindingRequests     int
 
@@ -131,15 +141,15 @@ type AgentConfig struct {
 }
 
 type inboundSTUN struct {
-	source netip.AddrPort
+	source Endpoint
 	msg    STUNMessage
 }
 
 type pendingBindingRequest struct {
 	txID         [12]byte
 	pair         *pairEntry
-	destination  netip.AddrPort
 	sentAt       time.Time
+	controlling  bool
 	useCandidate bool
 }
 
@@ -155,6 +165,14 @@ type pairEntry struct {
 	lastSent           time.Time
 	lastReceived       time.Time
 	currentRTT         time.Duration
+}
+
+func (p *pairEntry) endpoint() Endpoint {
+	return Endpoint{Address: p.remote.Address, Relay: p.local.Relay}
+}
+
+func (p *pairEntry) isRelayed() bool {
+	return p.local.Type == CandidateRelay || p.remote.Type == CandidateRelay
 }
 
 func (p *pairEntry) snapshot() CandidatePair {
@@ -195,6 +213,7 @@ type Agent struct {
 	hostAcceptanceMinWait  time.Duration
 	srflxAcceptanceMinWait time.Duration
 	prflxAcceptanceMinWait time.Duration
+	relayAcceptanceMinWait time.Duration
 	stunGatherTimeout      time.Duration
 	maxBindingRequests     int
 
@@ -203,28 +222,28 @@ type Agent struct {
 	cancel          context.CancelFunc
 	stopParent      func() bool
 	started         atomic.Bool
-	closed          atomic.Bool
-	actorWG         sync.WaitGroup
-	actorDone       chan struct{}
+	wg              sync.WaitGroup
+	gatherWG        sync.WaitGroup
 
 	notifyAccess sync.Mutex
 	notifyQueue  []agentEvent
 	notifyWake   chan struct{}
-	notifyWG     sync.WaitGroup
-	inCallback   atomic.Bool
 
 	inboundCh    chan inboundSTUN
 	remoteCandCh chan Candidate
 	localCandCh  chan Candidate
+	relayLostCh  chan *turn.Client
 	gatherDoneCh chan struct{}
-	trafficCh    chan netip.AddrPort
+	trafficCh    chan Endpoint
 
 	startedAt         time.Time
 	lastCandidateAt   time.Time
-	gatherDone        bool
+	gathering         int
 	forwardedInjected bool
+	turnAllowed       bool
 	localCandidates   []*Candidate
 	remoteCandidates  []*Candidate
+	withheldRemotes   []Candidate
 	pairs             []*pairEntry
 	pending           map[[12]byte]*pendingBindingRequest
 	selectedPair      *pairEntry
@@ -271,6 +290,10 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 	if config.PrflxAcceptanceMinWait != nil {
 		prflxWait = *config.PrflxAcceptanceMinWait
 	}
+	relayWait := defaultRelayAcceptanceMinWait
+	if config.RelayAcceptanceMinWait != nil {
+		relayWait = *config.RelayAcceptanceMinWait
+	}
 
 	agentCtx, agentCancel := context.WithCancel(context.Background())
 
@@ -285,17 +308,18 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 		hostAcceptanceMinWait:  hostWait,
 		srflxAcceptanceMinWait: srflxWait,
 		prflxAcceptanceMinWait: prflxWait,
+		relayAcceptanceMinWait: relayWait,
 		stunGatherTimeout:      cmp.Or(config.STUNGatherTimeout, defaultSTUNGatherTimeout),
 		maxBindingRequests:     cmp.Or(config.MaxBindingRequests, defaultMaxBindingRequests),
 		ctx:                    agentCtx,
 		cancel:                 agentCancel,
-		actorDone:              make(chan struct{}),
 		notifyWake:             make(chan struct{}, 1),
 		inboundCh:              make(chan inboundSTUN, 64),
 		remoteCandCh:           make(chan Candidate, 64),
 		localCandCh:            make(chan Candidate, 32),
+		relayLostCh:            make(chan *turn.Client),
 		gatherDoneCh:           make(chan struct{}),
-		trafficCh:              make(chan netip.AddrPort, 16),
+		trafficCh:              make(chan Endpoint, 16),
 		pending:                make(map[[12]byte]*pendingBindingRequest),
 	}, nil
 }
@@ -303,7 +327,7 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 func (a *Agent) Start(ctx context.Context) error {
 	a.lifecycleAccess.Lock()
 	defer a.lifecycleAccess.Unlock()
-	if a.closed.Load() {
+	if a.ctx.Err() != nil {
 		return E.New("ICE agent is closed")
 	}
 	if a.started.Load() {
@@ -316,7 +340,7 @@ func (a *Agent) Start(ctx context.Context) error {
 	a.config.Mux.registerAgent(a.config.LocalCredentials.Ufrag, a)
 
 	if a.hasCallbacks() {
-		a.notifyWG.Go(a.notifyLoop)
+		a.wg.Go(a.notifyLoop)
 	}
 
 	a.gatherHostCandidates()
@@ -330,20 +354,18 @@ func (a *Agent) Start(ctx context.Context) error {
 	a.setState(StateChecking)
 
 	if len(a.config.STUNServers) > 0 {
-		a.actorWG.Go(a.gatherSrflxCandidates)
-	} else {
-		a.gatherDone = true
-		close(a.gatherDoneCh)
+		a.gathering++
+		a.gatherWG.Go(a.gatherSrflxCandidates)
 	}
-	a.actorWG.Go(a.run)
+	a.wg.Go(a.run)
 	return nil
 }
 
 func (a *Agent) AddRemoteCandidate(c Candidate) error {
-	if a.closed.Load() {
+	if a.ctx.Err() != nil {
 		return E.New("ICE agent is closed")
 	}
-	if c.Type == CandidateRelay || !c.Address.IsValid() || c.Address.Port() == 0 {
+	if !c.Address.IsValid() || c.Address.Port() == 0 {
 		return nil
 	}
 	if c.Protocol != "" && c.Protocol != "udp" && c.Protocol != "UDP" {
@@ -369,18 +391,15 @@ func (a *Agent) AddRemoteCandidate(c Candidate) error {
 	select {
 	case a.remoteCandCh <- c.Clone():
 		return nil
-	case <-a.actorDone:
-		return E.New("ICE agent is closed")
 	case <-a.ctx.Done():
 		return a.ctx.Err()
 	}
 }
 
-func (a *Agent) NotifyTraffic(remote netip.AddrPort) {
-	if !a.started.Load() || a.closed.Load() || !remote.IsValid() {
+func (a *Agent) NotifyTraffic(remote Endpoint) {
+	if !a.started.Load() || a.ctx.Err() != nil {
 		return
 	}
-	remote = netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
 	select {
 	case a.trafficCh <- remote:
 	default:
@@ -388,40 +407,14 @@ func (a *Agent) NotifyTraffic(remote netip.AddrPort) {
 }
 
 func (a *Agent) Close() error {
-	a.lifecycleAccess.Lock()
-	wasClosed := a.closed.Swap(true)
-	wasStarted := a.started.Load()
-	if !wasClosed {
-		a.cancel()
-		a.config.Mux.unregisterAgent(a)
-		if !wasStarted {
-			close(a.actorDone)
-		}
-	}
-	a.lifecycleAccess.Unlock()
-
-	if wasStarted {
-		a.actorWG.Wait()
-		if a.hasCallbacks() && (!a.inCallback.Load() || !onAgentCallbackStack()) {
-			a.notifyWG.Wait()
-		}
-	}
+	a.cancel()
 	return nil
 }
 
-func onAgentCallbackStack() bool {
-	var pcs [64]uintptr
-	n := runtime.Callers(2, pcs[:])
-	frames := runtime.CallersFrames(pcs[:n])
-	for {
-		frame, more := frames.Next()
-		if strings.HasSuffix(frame.Function, ".(*Agent).runCallback") {
-			return true
-		}
-		if !more {
-			return false
-		}
-	}
+func (a *Agent) Wait() {
+	a.lifecycleAccess.Lock()
+	defer a.lifecycleAccess.Unlock()
+	a.wg.Wait()
 }
 
 func (a *Agent) hasCallbacks() bool {
@@ -438,10 +431,6 @@ func (a *Agent) emitEvent(ev agentEvent) {
 	a.notifyAccess.Lock()
 	a.notifyQueue = append(a.notifyQueue, ev)
 	a.notifyAccess.Unlock()
-	a.wakeNotifier()
-}
-
-func (a *Agent) wakeNotifier() {
 	select {
 	case a.notifyWake <- struct{}{}:
 	default:
@@ -449,23 +438,13 @@ func (a *Agent) wakeNotifier() {
 }
 
 func (a *Agent) notifyLoop() {
-	for {
+	for range a.notifyWake {
 		a.notifyAccess.Lock()
-		if len(a.notifyQueue) == 0 {
-			a.notifyAccess.Unlock()
-			select {
-			case <-a.notifyWake:
-				continue
-			case <-a.actorDone:
-				a.drainClosedEvent()
-				return
-			}
-		}
 		batch := a.notifyQueue
 		a.notifyQueue = nil
 		a.notifyAccess.Unlock()
 		for _, ev := range batch {
-			if a.closed.Load() && ev.kind != eventState {
+			if ev.kind != eventState && a.ctx.Err() != nil {
 				continue
 			}
 			a.runCallback(ev)
@@ -474,8 +453,6 @@ func (a *Agent) notifyLoop() {
 }
 
 func (a *Agent) runCallback(ev agentEvent) {
-	a.inCallback.Store(true)
-	defer a.inCallback.Store(false)
 	switch ev.kind {
 	case eventCandidate:
 		if a.config.OnCandidate != nil {
@@ -496,20 +473,8 @@ func (a *Agent) runCallback(ev agentEvent) {
 	}
 }
 
-func (a *Agent) drainClosedEvent() {
-	a.notifyAccess.Lock()
-	batch := a.notifyQueue
-	a.notifyQueue = nil
-	a.notifyAccess.Unlock()
-	for _, ev := range batch {
-		if ev.kind == eventState && a.config.OnStateChange != nil {
-			a.runCallback(ev)
-		}
-	}
-}
-
-func (a *Agent) enqueueSTUN(source netip.AddrPort, msg STUNMessage) {
-	if a.closed.Load() {
+func (a *Agent) enqueueSTUN(source Endpoint, msg STUNMessage) {
+	if a.ctx.Err() != nil {
 		return
 	}
 	select {
@@ -519,28 +484,26 @@ func (a *Agent) enqueueSTUN(source netip.AddrPort, msg STUNMessage) {
 }
 
 func (a *Agent) gatherHostCandidates() {
-	port4, port6 := a.config.Mux.LocalPorts()
-	ips := GatherHostAddresses(HostAddressOptions{
-		Finder:          a.config.InterfaceFinder,
-		OverlayPrefixes: a.config.OverlayPrefixes,
-		DisableIPv6:     a.config.DisableIPv6,
-	})
-	for i, ip := range ips {
-		port := port4
-		if ip.Is6() {
-			port = port6
-		}
-		if port == 0 {
-			continue
-		}
+	endpoints, err := a.config.Mux.hostEndpoints(a.ctx, a.config.OverlayPrefixes, a.config.DisableIPv6)
+	if err != nil {
+		a.config.Logger.Warn(E.Cause(err, "gather host candidates"))
+	}
+	for i, endpoint := range endpoints {
 		localPref := DefaultLocalPreference - uint16(min(i, int(DefaultLocalPreference)))
-		c := a.newLocalCandidate(CandidateHost, netip.AddrPortFrom(ip, port), netip.AddrPort{}, localPref)
+		c := a.newLocalCandidate(CandidateHost, endpoint, netip.AddrPort{}, localPref)
 		a.addLocalCandidateActor(c)
 	}
 }
 
+func (a *Agent) finishGathering() {
+	select {
+	case a.gatherDoneCh <- struct{}{}:
+	case <-a.ctx.Done():
+	}
+}
+
 func (a *Agent) gatherSrflxCandidates() {
-	defer close(a.gatherDoneCh)
+	defer a.finishGathering()
 	gatherCtx, cancel := context.WithTimeout(a.ctx, a.stunGatherTimeout)
 	defer cancel()
 
@@ -579,6 +542,48 @@ func (a *Agent) gatherSrflxCandidates() {
 		})
 	}
 	wait.Wait()
+}
+
+func (a *Agent) checkTURN(now time.Time) {
+	if a.turnAllowed || a.config.AllowTURN != nil && !a.config.AllowTURN(now.Sub(a.startedAt)) {
+		return
+	}
+	a.turnAllowed = true
+	for _, server := range a.config.TURNServers {
+		a.gathering++
+		a.gatherWG.Go(func() { a.holdRelayCandidate(server) })
+	}
+	for _, remote := range a.withheldRemotes {
+		a.addSingleRemoteCandidate(remote)
+	}
+	a.withheldRemotes = nil
+}
+
+func (a *Agent) holdRelayCandidate(server turn.Server) {
+	client, release, err := a.config.Mux.relays.Acquire(a.ctx, server)
+	if err != nil {
+		if a.ctx.Err() == nil {
+			a.config.Logger.Debug(E.Cause(err, "gather relay candidate from ", server))
+		}
+		a.finishGathering()
+		return
+	}
+	defer release()
+	c := a.newLocalCandidate(CandidateRelay, client.RelayedAddress(), client.MappedAddress(), DefaultLocalPreference-3+server.Preference())
+	c.Relay = client
+	select {
+	case a.localCandCh <- c:
+	case <-a.ctx.Done():
+	}
+	a.finishGathering()
+	select {
+	case <-client.Done():
+		select {
+		case a.relayLostCh <- client:
+		case <-a.ctx.Done():
+		}
+	case <-a.ctx.Done():
+	}
 }
 
 func (a *Agent) newLocalCandidate(typ CandidateType, addr, relAddr netip.AddrPort, localPref uint16) Candidate {
@@ -634,7 +639,41 @@ func (a *Agent) addLocalCandidateActor(c Candidate) {
 	}
 }
 
+// dropRelay reports whether the selected pair is lost.
+func (a *Agent) dropRelay(client *turn.Client) bool {
+	isLost := func(pair *pairEntry) bool { return pair.local.Relay == client }
+	a.localCandidates = slices.DeleteFunc(a.localCandidates, func(c *Candidate) bool { return c.Relay == client })
+	a.dropPairs(isLost)
+	return a.selectedPair != nil && isLost(a.selectedPair)
+}
+
+func (a *Agent) dropPairs(match func(*pairEntry) bool) {
+	a.pairs = slices.DeleteFunc(a.pairs, match)
+	for txID, request := range a.pending {
+		if match(request.pair) {
+			delete(a.pending, txID)
+			a.config.Mux.unregisterTx(txID)
+		}
+	}
+	if a.nominatedPair != nil && match(a.nominatedPair) {
+		a.nominatedPair = nil
+	}
+}
+
+func (a *Agent) isWithheld(address netip.AddrPort) bool {
+	return slices.ContainsFunc(a.withheldRemotes, func(c Candidate) bool { return c.Address == address })
+}
+
 func (a *Agent) addRemoteCandidateActor(c Candidate) {
+	if c.Type == CandidateRelay && !a.turnAllowed {
+		existing := a.findRemoteByAddr(c.Address)
+		if existing == nil || a.selectedPair == nil || a.selectedPair.remote != existing {
+			a.remoteCandidates = slices.DeleteFunc(a.remoteCandidates, func(it *Candidate) bool { return it == existing })
+			a.dropPairs(func(pair *pairEntry) bool { return pair.remote == existing })
+			a.withheldRemotes = append(a.withheldRemotes, c)
+			return
+		}
+	}
 	a.addSingleRemoteCandidate(c)
 	if extra, ok := ExtraSrflxCandidate(c); ok {
 		a.addSingleRemoteCandidate(extra)
@@ -650,6 +689,9 @@ func (a *Agent) addSingleRemoteCandidate(c Candidate) {
 				existing.RelatedAddr = c.RelatedAddr
 				existing.Foundation = c.Foundation
 				upgraded = true
+				if a.state == StateConnected && a.selectedPair.remote == existing {
+					a.publishSelectedPair()
+				}
 			}
 			if c.Priority > existing.Priority {
 				existing.Priority = c.Priority
@@ -718,12 +760,12 @@ func (a *Agent) findRemoteByAddr(addr netip.AddrPort) *Candidate {
 	return nil
 }
 
-func (a *Agent) findLocalForInbound(source netip.AddrPort, pairID string) *Candidate {
-	isV4 := source.Addr().Is4()
+func (a *Agent) findLocalForInbound(source Endpoint, pairID string) *Candidate {
+	isV4 := source.Address.Addr().Is4()
 	if pairID != "" {
 		if _, targetID, ok := ParseCandidatePairID(pairID); ok {
 			for _, local := range a.localCandidates {
-				if local.ID == targetID && local.Address.Addr().Is4() == isV4 {
+				if local.ID == targetID && local.Address.Addr().Is4() == isV4 && local.Relay == source.Relay {
 					return local
 				}
 			}
@@ -731,7 +773,7 @@ func (a *Agent) findLocalForInbound(source netip.AddrPort, pairID string) *Candi
 	}
 	var best *Candidate
 	for _, local := range a.localCandidates {
-		if local.Address.Addr().Is4() != isV4 {
+		if local.Address.Addr().Is4() != isV4 || local.Relay != source.Relay {
 			continue
 		}
 		if best == nil || local.Priority > best.Priority {
@@ -755,21 +797,16 @@ func (a *Agent) sortPairs() {
 }
 
 func (a *Agent) run() {
-	defer func() {
-		if a.stopParent != nil {
-			a.stopParent()
-		}
-		for txID := range a.pending {
-			a.config.Mux.unregisterTx(txID)
-		}
-		clear(a.pending)
-		if a.state != StateFailed && a.state != StateClosed {
-			a.setState(StateClosed)
-		}
-		a.config.Mux.unregisterAgent(a)
-		close(a.actorDone)
-	}()
+	final := a.runChecks()
+	a.stopParent()
+	a.cancel()
+	a.config.Mux.unregisterAgent(a)
+	a.gatherWG.Wait()
+	a.setState(final)
+	close(a.notifyWake)
+}
 
+func (a *Agent) runChecks() ConnectionState {
 	nextCheck := time.Now().Add(a.checkInterval)
 	checkTimer := time.NewTimer(a.checkInterval)
 	defer checkTimer.Stop()
@@ -777,45 +814,41 @@ func (a *Agent) run() {
 	keepaliveTicker := time.NewTicker(a.idleInterval())
 	defer keepaliveTicker.Stop()
 
-	gatherDoneCh := a.gatherDoneCh
-	if a.gatherDone {
-		gatherDoneCh = nil
-	}
-
-	if !a.config.Lite && len(a.pairs) > 0 {
-		a.tickConnectivity(time.Now())
+	a.checkTURN(time.Now())
+	if !a.config.Lite && len(a.pairs) > 0 && a.tickConnectivity(time.Now()) {
+		return StateFailed
 	}
 
 	for {
 		select {
 		case <-a.ctx.Done():
-			return
+			return StateClosed
 		case c := <-a.localCandCh:
 			a.addLocalCandidateActor(c)
-			if !a.config.Lite {
-				a.tickConnectivity(time.Now())
+			if !a.config.Lite && a.tickConnectivity(time.Now()) {
+				return StateFailed
 			}
 		case c := <-a.remoteCandCh:
 			a.addRemoteCandidateActor(c)
-			if !a.config.Lite {
-				a.tickConnectivity(time.Now())
+			if !a.config.Lite && a.tickConnectivity(time.Now()) {
+				return StateFailed
 			}
-		case <-gatherDoneCh:
-			a.gatherDone = true
-			gatherDoneCh = nil
+		case client := <-a.relayLostCh:
+			if a.dropRelay(client) {
+				return StateFailed
+			}
+		case <-a.gatherDoneCh:
+			a.gathering--
 		case inbound := <-a.inboundCh:
 			a.handleInbound(inbound.source, inbound.msg, time.Now())
 		case remote := <-a.trafficCh:
-			now := time.Now()
-			if a.selectedPair != nil && a.selectedPair.remote.Address == remote {
-				a.selectedPair.lastReceived = now
-				if a.state == StateDisconnected {
-					a.setState(StateConnected)
-				}
-			}
+			a.recordTraffic(remote, time.Now())
 		case now := <-checkTimer.C:
+			if a.selectedPair == nil {
+				a.checkTURN(now)
+			}
 			if a.tickConnectivity(now) {
-				return
+				return StateFailed
 			}
 			nextCheck = now.Add(a.checkDelay(now))
 			checkTimer.Reset(time.Until(nextCheck))
@@ -889,11 +922,7 @@ func (a *Agent) tickConnectivity(now time.Time) (failed bool) {
 	}
 
 	if a.config.Lite {
-		if a.disconnectedTimeout > 0 && a.failedTimeout > 0 && now.Sub(a.startedAt) > a.disconnectedTimeout+a.failedTimeout {
-			a.setState(StateFailed)
-			return true
-		}
-		return false
+		return a.disconnectedTimeout > 0 && a.failedTimeout > 0 && now.Sub(a.startedAt) > a.disconnectedTimeout+a.failedTimeout
 	}
 
 	if a.controlling {
@@ -918,11 +947,7 @@ func (a *Agent) tickConnectivity(now time.Time) (failed bool) {
 
 	a.pingCandidatePairs(now, 0)
 
-	if a.shouldFailChecking(now) {
-		a.setState(StateFailed)
-		return true
-	}
-	return false
+	return a.shouldFailChecking(now)
 }
 
 func (a *Agent) probeBetterPairs(now time.Time) {
@@ -950,7 +975,7 @@ func (a *Agent) probeBetterPairs(now time.Time) {
 }
 
 func (a *Agent) pingCandidatePairs(now time.Time, minPriority uint64) {
-	sent := 0
+	var sent, sentRelayed int
 	for _, pair := range a.pairs {
 		if minPriority > 0 && pair.priority <= minPriority {
 			break
@@ -964,20 +989,24 @@ func (a *Agent) pingCandidatePairs(now time.Time, minPriority uint64) {
 			pair.state = PairFailed
 			continue
 		}
-		if sent >= maxChecksPerTick {
+		budget := &sent
+		if pair.isRelayed() {
+			budget = &sentRelayed
+		}
+		if *budget >= maxChecksPerTick {
 			continue
 		}
 		a.sendBindingRequest(pair, false, now)
-		sent++
+		*budget++
 	}
 }
 
 func (a *Agent) shouldFailChecking(now time.Time) bool {
 	totalTimeout := a.disconnectedTimeout + a.failedTimeout
-	if totalTimeout > 0 && now.Sub(a.lastCandidateAt) > totalTimeout && a.gatherDone {
+	if totalTimeout > 0 && now.Sub(a.lastCandidateAt) > totalTimeout && a.gathering == 0 {
 		return true
 	}
-	if !a.gatherDone || len(a.pairs) == 0 {
+	if a.gathering > 0 || len(a.pairs) == 0 {
 		return false
 	}
 	for _, pair := range a.pairs {
@@ -996,14 +1025,9 @@ func (a *Agent) validateSelectedPair(now time.Time) (failed bool) {
 	}
 	switch {
 	case totalFailure > 0 && sinceRecv > totalFailure:
-		a.setState(StateFailed)
 		return true
 	case a.disconnectedTimeout > 0 && sinceRecv > a.disconnectedTimeout:
 		a.setState(StateDisconnected)
-	default:
-		if a.state == StateDisconnected {
-			a.setState(StateConnected)
-		}
 	}
 	return false
 }
@@ -1020,8 +1044,8 @@ func (a *Agent) acceptanceMinWait(typ CandidateType) time.Duration {
 		return a.hostAcceptanceMinWait
 	case CandidateSrflx:
 		return a.srflxAcceptanceMinWait
-	case CandidatePrflx:
-		return a.prflxAcceptanceMinWait
+	case CandidateRelay:
+		return a.relayAcceptanceMinWait
 	default:
 		return a.prflxAcceptanceMinWait
 	}
@@ -1057,8 +1081,8 @@ func (a *Agent) sendBindingRequest(pair *pairEntry, useCandidate bool, now time.
 	a.pending[txID] = &pendingBindingRequest{
 		txID:         txID,
 		pair:         pair,
-		destination:  pair.remote.Address,
 		sentAt:       now,
+		controlling:  a.controlling,
 		useCandidate: useCandidate && a.controlling,
 	}
 	a.config.Mux.registerTx(txID, a)
@@ -1068,12 +1092,12 @@ func (a *Agent) sendBindingRequest(pair *pairEntry, useCandidate bool, now time.
 		pair.bindingRequests++
 	}
 	pair.lastSent = now
-	if err := a.config.Mux.SendBytes(pair.remote.Address, raw); err != nil {
+	if err := a.config.Mux.SendBytes(pair.endpoint(), raw); err != nil {
 		a.config.Logger.Trace("send STUN binding request to ", pair.remote.Address, ": ", err)
 	}
 }
 
-func (a *Agent) sendBindingSuccess(req STUNMessage, source netip.AddrPort, local, remote *Candidate) {
+func (a *Agent) sendBindingSuccess(req STUNMessage, source Endpoint, local, remote *Candidate) {
 	var localID, remoteID string
 	if local != nil {
 		localID = local.ID
@@ -1084,16 +1108,16 @@ func (a *Agent) sendBindingSuccess(req STUNMessage, source netip.AddrPort, local
 	resp := STUNMessage{
 		Type:            STUNBindingSuccess,
 		TransactionID:   req.TransactionID,
-		XORMappedAddr:   source,
+		XORMappedAddr:   source.Address,
 		CandidatePairID: FormatCandidatePairID(localID, remoteID),
 	}
 	raw := EncodeSTUN(resp, a.config.LocalCredentials.Password, true)
 	if err := a.config.Mux.SendBytes(source, raw); err != nil {
-		a.config.Logger.Trace("send STUN binding response to ", source, ": ", err)
+		a.config.Logger.Trace("send STUN binding response to ", source.Address, ": ", err)
 	}
 }
 
-func (a *Agent) sendRoleConflict(req STUNMessage, source netip.AddrPort) {
+func (a *Agent) sendRoleConflict(req STUNMessage, source Endpoint) {
 	resp := STUNMessage{
 		Type:          STUNBindingError,
 		TransactionID: req.TransactionID,
@@ -1102,11 +1126,11 @@ func (a *Agent) sendRoleConflict(req STUNMessage, source netip.AddrPort) {
 	}
 	raw := EncodeSTUN(resp, a.config.LocalCredentials.Password, true)
 	if err := a.config.Mux.SendBytes(source, raw); err != nil {
-		a.config.Logger.Trace("send STUN role conflict to ", source, ": ", err)
+		a.config.Logger.Trace("send STUN role conflict to ", source.Address, ": ", err)
 	}
 }
 
-func (a *Agent) handleInbound(source netip.AddrPort, msg STUNMessage, now time.Time) {
+func (a *Agent) handleInbound(source Endpoint, msg STUNMessage, now time.Time) {
 	switch msg.Type {
 	case STUNBindingRequest:
 		a.handleBindingRequest(source, msg, now)
@@ -1117,7 +1141,10 @@ func (a *Agent) handleInbound(source netip.AddrPort, msg STUNMessage, now time.T
 	}
 }
 
-func (a *Agent) handleBindingRequest(source netip.AddrPort, msg STUNMessage, now time.Time) {
+func (a *Agent) handleBindingRequest(source Endpoint, msg STUNMessage, now time.Time) {
+	if a.isWithheld(source.Address) {
+		return
+	}
 	expectedUser := a.config.LocalCredentials.Ufrag + ":" + a.config.RemoteCredentials.Ufrag
 	if msg.Username != expectedUser {
 		return
@@ -1146,12 +1173,15 @@ func (a *Agent) handleBindingRequest(source netip.AddrPort, msg STUNMessage, now
 
 	local := a.findLocalForInbound(source, msg.CandidatePairID)
 	if local == nil {
+		if source.Relay != nil {
+			return
+		}
 		port4, port6 := a.config.Mux.LocalPorts()
 		has4, has6 := a.config.Mux.HasSockets()
 		port := port4
 		hasSocket := has4
 		localIP := netip.IPv4Unspecified()
-		if source.Addr().Is6() {
+		if source.Address.Addr().Is6() {
 			port = port6
 			hasSocket = has6
 			localIP = netip.IPv6Unspecified()
@@ -1166,7 +1196,7 @@ func (a *Agent) handleBindingRequest(source netip.AddrPort, msg STUNMessage, now
 		local = &stored
 	}
 
-	remote := a.findRemoteByAddr(source)
+	remote := a.findRemoteByAddr(source.Address)
 	if remote == nil {
 		prio := msg.Priority
 		if !msg.HasPriority || prio == 0 {
@@ -1178,15 +1208,15 @@ func (a *Agent) handleBindingRequest(source netip.AddrPort, msg STUNMessage, now
 		}
 		prflx := Candidate{
 			ID:         candID,
-			Foundation: ComputeFoundation(CandidatePrflx, source.Addr()),
+			Foundation: ComputeFoundation(CandidatePrflx, source.Address.Addr()),
 			Component:  DefaultComponent,
 			Protocol:   "udp",
 			Priority:   prio,
-			Address:    source,
+			Address:    source.Address,
 			Type:       CandidatePrflx,
 		}
 		a.remoteCandidates = append(a.remoteCandidates, &prflx)
-		a.config.Mux.registerRemote(source, a)
+		a.config.Mux.registerRemote(source.Address, a)
 		remote = &prflx
 		a.lastCandidateAt = now
 		for _, lc := range a.localCandidates {
@@ -1198,13 +1228,7 @@ func (a *Agent) handleBindingRequest(source netip.AddrPort, msg STUNMessage, now
 	if pair == nil {
 		return
 	}
-	pair.lastReceived = now
-	if a.selectedPair != nil && a.selectedPair.remote.Address == source {
-		a.selectedPair.lastReceived = now
-		if a.state == StateDisconnected {
-			a.setState(StateConnected)
-		}
-	}
+	a.recordTraffic(source, now)
 
 	a.sendBindingSuccess(msg, source, local, remote)
 
@@ -1240,7 +1264,7 @@ func (a *Agent) handleBindingRequest(source netip.AddrPort, msg STUNMessage, now
 	}
 }
 
-func (a *Agent) handleBindingSuccess(source netip.AddrPort, msg STUNMessage, now time.Time) {
+func (a *Agent) handleBindingSuccess(source Endpoint, msg STUNMessage, now time.Time) {
 	pending, ok := a.pending[msg.TransactionID]
 	if !ok {
 		return
@@ -1248,7 +1272,7 @@ func (a *Agent) handleBindingSuccess(source netip.AddrPort, msg STUNMessage, now
 	if msg.VerifyIntegrity(a.config.RemoteCredentials.Password) != nil {
 		return
 	}
-	if pending.destination != source {
+	if pending.pair.endpoint() != source {
 		return
 	}
 	delete(a.pending, msg.TransactionID)
@@ -1257,7 +1281,6 @@ func (a *Agent) handleBindingSuccess(source netip.AddrPort, msg STUNMessage, now
 	rtt := max(time.Nanosecond, now.Sub(pending.sentAt))
 	pair := pending.pair
 	pair.state = PairSucceeded
-	pair.lastReceived = now
 	pair.currentRTT = rtt
 
 	if a.selectedPair == pair {
@@ -1265,9 +1288,7 @@ func (a *Agent) handleBindingSuccess(source netip.AddrPort, msg STUNMessage, now
 		if sample.Latency > 0 {
 			a.emitEvent(agentEvent{kind: eventLatency, latency: sample})
 		}
-		if a.state == StateDisconnected {
-			a.setState(StateConnected)
-		}
+		a.recordTraffic(source, now)
 	}
 
 	if a.controlling {
@@ -1306,7 +1327,7 @@ func (a *Agent) handleBindingSuccess(source netip.AddrPort, msg STUNMessage, now
 	}
 }
 
-func (a *Agent) handleBindingError(source netip.AddrPort, msg STUNMessage, now time.Time) {
+func (a *Agent) handleBindingError(source Endpoint, msg STUNMessage, now time.Time) {
 	pending, ok := a.pending[msg.TransactionID]
 	if !ok {
 		return
@@ -1314,19 +1335,21 @@ func (a *Agent) handleBindingError(source netip.AddrPort, msg STUNMessage, now t
 	if msg.VerifyIntegrity(a.config.RemoteCredentials.Password) != nil {
 		return
 	}
-	if pending.destination != source {
+	if pending.pair.endpoint() != source {
 		return
 	}
 	delete(a.pending, msg.TransactionID)
 	a.config.Mux.unregisterTx(msg.TransactionID)
 
 	if msg.ErrorCode == STUNErrorRoleConflict {
-		a.controlling = !a.controlling
-		var tieBytes [8]byte
-		rand.Read(tieBytes[:])
-		a.tieBreaker = binary.BigEndian.Uint64(tieBytes[:])
-		a.nominatedPair = nil
-		a.recomputePairPriorities()
+		if a.controlling == pending.controlling {
+			a.controlling = !a.controlling
+			var tieBytes [8]byte
+			rand.Read(tieBytes[:])
+			a.tieBreaker = binary.BigEndian.Uint64(tieBytes[:])
+			a.nominatedPair = nil
+			a.recomputePairPriorities()
+		}
 		pending.pair.bindingRequests = 0
 		pending.pair.state = PairInProgress
 		a.sendBindingRequest(pending.pair, false, now)
@@ -1342,13 +1365,30 @@ func (a *Agent) handleBindingError(source netip.AddrPort, msg STUNMessage, now t
 func (a *Agent) selectPair(pair *pairEntry, now time.Time) {
 	pair.lastReceived = now
 	a.selectedPair = pair
+	if pair.local.Relay != nil {
+		pair.local.Relay.Bind(pair.remote.Address)
+	}
 	if pair.currentRTT > 0 {
 		sample := a.sampler.Observe(pair.local.ID, pair.remote.ID, pair.currentRTT)
 		if sample.Latency > 0 {
 			a.emitEvent(agentEvent{kind: eventLatency, latency: sample})
 		}
 	}
-	a.emitEvent(agentEvent{kind: eventSelectedPair, pair: pair.snapshot()})
+	a.publishSelectedPair()
+}
+
+func (a *Agent) recordTraffic(source Endpoint, now time.Time) {
+	if a.selectedPair == nil || a.selectedPair.endpoint() != source {
+		return
+	}
+	a.selectedPair.lastReceived = now
+	if a.state == StateDisconnected {
+		a.publishSelectedPair()
+	}
+}
+
+func (a *Agent) publishSelectedPair() {
+	a.emitEvent(agentEvent{kind: eventSelectedPair, pair: a.selectedPair.snapshot()})
 	a.setState(StateConnected)
 }
 

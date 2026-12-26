@@ -7,7 +7,10 @@ import (
 	"github.com/sagernet/sing-netbird/key"
 )
 
-const DefaultMTU = 1280
+const (
+	DefaultMTU = 1280
+	MaxMTU     = 8192
+)
 
 type LazyState uint8
 
@@ -82,15 +85,15 @@ type NetworkMap struct {
 	RouteFirewallRules        []RouteFirewallRule
 	RouteFirewallRulesIsEmpty bool
 	Servers                   *ServerConfig
+	// Checks is nil when the update leaves the current checks unchanged.
+	Checks *Checks
 }
 
 type SelfPeer struct {
 	Key                             key.Public
 	Address                         netip.Prefix
 	AddressV6                       netip.Prefix
-	DNS                             string
 	FQDN                            string
-	MTU                             uint16
 	RoutingPeerDNSResolutionEnabled bool
 	LazyConnectionEnabled           bool
 	PQMode                          PQMode
@@ -121,7 +124,6 @@ type SystemMeta struct {
 	Hostname       string
 	GoOS           string
 	Kernel         string
-	Core           string
 	Platform       string
 	OS             string
 	NetBirdVersion string
@@ -129,6 +131,7 @@ type SystemMeta struct {
 	KernelVersion  string
 	OSVersion      string
 	Flags          ClientFlags
+	Posture        *Posture
 }
 
 type ClientFlags struct {

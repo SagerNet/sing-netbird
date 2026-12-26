@@ -40,7 +40,7 @@ func NewServer(ctx context.Context, exchange func(ctx context.Context, message *
 	}
 }
 
-func (s *Server) ServeStream(conn net.Conn) {
+func (s *Server) ServeStream(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 	var writeAccess sync.Mutex
 	var queries sync.WaitGroup
@@ -58,7 +58,7 @@ func (s *Server) ServeStream(conn net.Conn) {
 			return
 		}
 		queries.Go(func() {
-			response := s.handle(query, false)
+			response := s.handle(ctx, query, false)
 			if response == nil {
 				return
 			}
@@ -73,7 +73,7 @@ func (s *Server) ServeStream(conn net.Conn) {
 	}
 }
 
-func (s *Server) ServePacket(conn N.PacketConn) {
+func (s *Server) ServePacket(ctx context.Context, conn N.PacketConn) {
 	var queries sync.WaitGroup
 	defer conn.Close()
 	defer queries.Wait()
@@ -87,7 +87,7 @@ func (s *Server) ServePacket(conn N.PacketConn) {
 			return
 		}
 		queries.Go(func() {
-			response := s.handle(buffer.Bytes(), true)
+			response := s.handle(ctx, buffer.Bytes(), true)
 			buffer.Release()
 			if response != nil {
 				writer.WriteTo(response, destination.UDPAddr())
@@ -96,13 +96,14 @@ func (s *Server) ServePacket(conn N.PacketConn) {
 	}
 }
 
-func (s *Server) handle(query []byte, datagram bool) []byte {
+func (s *Server) handle(ctx context.Context, query []byte, datagram bool) []byte {
 	var message dns.Msg
 	if err := message.Unpack(query); err != nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, queryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
+	defer context.AfterFunc(s.ctx, cancel)()
 	response, err := s.exchange(ctx, &message)
 	if err != nil || response == nil {
 		response = new(dns.Msg).SetRcode(&message, dns.RcodeServerFailure)

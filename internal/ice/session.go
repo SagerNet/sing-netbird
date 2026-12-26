@@ -10,8 +10,8 @@ import (
 
 	"github.com/sagernet/sing-netbird/control"
 	"github.com/sagernet/sing-netbird/internal/portmap"
+	"github.com/sagernet/sing-netbird/internal/turn"
 	"github.com/sagernet/sing-netbird/key"
-	C "github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
@@ -114,8 +114,9 @@ type PeerSessionConfig struct {
 	Controlling     *bool
 	Lite            bool
 	STUNServers     func() []control.HostConfig
+	TURNServers     func() []turn.Server
+	AllowTURN       func(elapsed time.Duration) bool
 	Lookup          func(context.Context, string) ([]netip.Addr, error)
-	InterfaceFinder C.InterfaceFinder
 	OverlayPrefixes func() []netip.Prefix
 	DisableIPv6     bool
 	PortMapping     func() portmap.Mapping
@@ -127,29 +128,28 @@ type PeerSessionConfig struct {
 	HostAcceptanceMinWait  *time.Duration
 	SrflxAcceptanceMinWait *time.Duration
 	PrflxAcceptanceMinWait *time.Duration
+	RelayAcceptanceMinWait *time.Duration
 	STUNGatherTimeout      time.Duration
 	MaxBindingRequests     int
 
-	OnCandidate    func(Candidate)
-	OnSelectedPair func(CandidatePair)
-	OnConnected    func(CandidatePair, RemoteOffer)
-	OnDisconnected func(remoteSessionChanged bool)
-	OnLatency      func(LatencySample)
-	Logger         logger.Logger
+	OnCandidate      func(Candidate)
+	OnSelectedPair   func(CandidatePair)
+	OnConnected      func(CandidatePair, RemoteOffer)
+	OnDisconnected   func(remoteSessionChanged bool)
+	OnRecoveryFailed func()
+	OnLatency        func(LatencySample)
+	Logger           logger.Logger
 }
 
 type PeerSession struct {
 	config           PeerSessionConfig
 	localCredentials Credentials
 
-	access               sync.Mutex
-	sessionID            SessionID
-	remoteSessionID      SessionID
-	remoteSessionChanged bool
-	agent                *Agent
-	connectedAgent       *Agent
-	connecting           bool
-	connected            bool
+	access          sync.Mutex
+	sessionID       SessionID
+	remoteSessionID SessionID
+	agent           *Agent
+	state           ConnectionState
 }
 
 func NewPeerSession(config PeerSessionConfig) *PeerSession {
@@ -176,16 +176,16 @@ func (s *PeerSession) SessionID() SessionID {
 func (s *PeerSession) InProgress() bool {
 	s.access.Lock()
 	defer s.access.Unlock()
-	return s.connecting
+	return s.state == StateChecking || s.state == StateDisconnected
 }
 
 func (s *PeerSession) Connected() bool {
 	s.access.Lock()
 	defer s.access.Unlock()
-	return s.connected
+	return s.state == StateConnected
 }
 
-func (s *PeerSession) NotifyTraffic(remote netip.AddrPort) {
+func (s *PeerSession) NotifyTraffic(remote Endpoint) {
 	s.access.Lock()
 	agent := s.agent
 	s.access.Unlock()
@@ -210,29 +210,20 @@ func (s *PeerSession) OnRemoteOffer(ctx context.Context, offer RemoteOffer) erro
 	}
 
 	s.access.Lock()
-	var oldAgent *Agent
-	if s.agent != nil || s.connecting {
-		if offer.SessionID.IsZero() {
-			s.access.Unlock()
-			return nil
-		}
-		if s.remoteSessionID == offer.SessionID {
-			s.access.Unlock()
-			return nil
-		}
-		// Keep the already-advertised local session ID when following a remote restart;
-		// answers receive no reply, so rotating it here would trigger ping-pong restarts.
-		s.remoteSessionChanged = true
-		oldAgent = s.agent
-		s.agent = nil
-		s.connecting = false
-		s.connected = false
-		s.remoteSessionID = ""
+	oldAgent := s.agent
+	wasConnected := s.state == StateConnected
+	if oldAgent != nil && s.state != StateFailed && s.state != StateClosed && (offer.SessionID.IsZero() || s.remoteSessionID == offer.SessionID) {
+		s.access.Unlock()
+		return nil
 	}
 
 	var stuns []control.HostConfig
 	if s.config.STUNServers != nil {
 		stuns = s.config.STUNServers()
+	}
+	var turns []turn.Server
+	if s.config.TURNServers != nil {
+		turns = s.config.TURNServers()
 	}
 	var overlay []netip.Prefix
 	if s.config.OverlayPrefixes != nil {
@@ -249,8 +240,9 @@ func (s *PeerSession) OnRemoteOffer(ctx context.Context, offer RemoteOffer) erro
 		LocalCredentials:       s.localCredentials,
 		RemoteCredentials:      offer.Credentials,
 		STUNServers:            stuns,
+		TURNServers:            turns,
+		AllowTURN:              s.config.AllowTURN,
 		Lookup:                 s.config.Lookup,
-		InterfaceFinder:        s.config.InterfaceFinder,
 		OverlayPrefixes:        overlay,
 		DisableIPv6:            s.config.DisableIPv6,
 		PortMapping:            s.config.PortMapping,
@@ -261,6 +253,7 @@ func (s *PeerSession) OnRemoteOffer(ctx context.Context, offer RemoteOffer) erro
 		HostAcceptanceMinWait:  s.config.HostAcceptanceMinWait,
 		SrflxAcceptanceMinWait: s.config.SrflxAcceptanceMinWait,
 		PrflxAcceptanceMinWait: s.config.PrflxAcceptanceMinWait,
+		RelayAcceptanceMinWait: s.config.RelayAcceptanceMinWait,
 		STUNGatherTimeout:      s.config.STUNGatherTimeout,
 		MaxBindingRequests:     s.config.MaxBindingRequests,
 		OnCandidate:            s.config.OnCandidate,
@@ -278,23 +271,25 @@ func (s *PeerSession) OnRemoteOffer(ctx context.Context, offer RemoteOffer) erro
 	newAgent, err = NewAgent(agentCfg)
 	if err != nil {
 		s.access.Unlock()
-		if oldAgent != nil {
-			oldAgent.Close()
-		}
 		return err
 	}
+	// Keep the already-advertised local session ID when following a remote restart;
+	// answers receive no reply, so rotating it here would trigger ping-pong restarts.
 	s.agent = newAgent
-	s.connecting = true
-	s.connected = false
+	s.state = StateChecking
 	s.remoteSessionID = offer.SessionID
 	s.access.Unlock()
 
 	if oldAgent != nil {
 		oldAgent.Close()
+		oldAgent.Wait()
+		if wasConnected && s.config.OnDisconnected != nil {
+			s.config.OnDisconnected(true)
+		}
 	}
 
 	if err := newAgent.Start(ctx); err != nil {
-		s.teardownAgent(newAgent)
+		s.handleStateChange(newAgent, StateClosed)
 		return err
 	}
 	return nil
@@ -306,10 +301,8 @@ func (s *PeerSession) handleSelectedPair(agent *Agent, pair CandidatePair, offer
 		s.access.Unlock()
 		return
 	}
-	firstConnect := !s.connected
-	s.connecting = false
-	s.connected = true
-	s.connectedAgent = agent
+	firstConnect := s.state != StateConnected
+	s.state = StateConnected
 	s.access.Unlock()
 
 	if s.config.OnSelectedPair != nil {
@@ -321,60 +314,53 @@ func (s *PeerSession) handleSelectedPair(agent *Agent, pair CandidatePair, offer
 }
 
 func (s *PeerSession) handleStateChange(agent *Agent, state ConnectionState) {
-	switch state {
-	case StateConnected:
-		s.access.Lock()
-		if s.agent == agent {
-			s.connecting = false
-			s.connected = true
-			s.connectedAgent = agent
-		}
-		s.access.Unlock()
-	case StateFailed, StateDisconnected, StateClosed:
-		sessionChanged, wasConnected := s.teardownAgent(agent)
-		if wasConnected && s.config.OnDisconnected != nil {
-			s.config.OnDisconnected(sessionChanged)
-		}
+	if state != StateDisconnected && state != StateFailed && state != StateClosed {
+		return
 	}
-}
-
-func (s *PeerSession) teardownAgent(agent *Agent) (sessionChanged bool, wasConnected bool) {
-	agent.Close()
-
 	s.access.Lock()
-	defer s.access.Unlock()
-
-	sessionChanged = s.remoteSessionChanged
-	s.remoteSessionChanged = false
-
-	if s.agent == agent {
+	if s.agent != agent {
+		s.access.Unlock()
+		return
+	}
+	previous := s.state
+	s.state = state
+	if state != StateDisconnected {
 		s.sessionID = NewSessionID()
-		s.agent = nil
-		s.connecting = false
-		s.connected = false
 		s.remoteSessionID = ""
 	}
-	if s.connectedAgent == agent {
-		s.connectedAgent = nil
-		wasConnected = true
+	s.access.Unlock()
+
+	if previous == StateConnected && s.config.OnDisconnected != nil {
+		s.config.OnDisconnected(false)
 	}
-	return sessionChanged, wasConnected
+	if state == StateDisconnected {
+		return
+	}
+	if previous == StateDisconnected && s.config.OnRecoveryFailed != nil {
+		s.config.OnRecoveryFailed()
+	}
+
+	s.access.Lock()
+	if s.agent == agent {
+		s.agent = nil
+	}
+	s.access.Unlock()
+}
+
+func (s *PeerSession) Stop() {
+	s.access.Lock()
+	defer s.access.Unlock()
+	if s.agent != nil {
+		s.agent.Close()
+	}
 }
 
 func (s *PeerSession) Close() {
 	s.access.Lock()
 	agent := s.agent
-	if agent != nil || s.connecting {
-		s.sessionID = NewSessionID()
-	}
-	s.agent = nil
-	s.connectedAgent = nil
-	s.connecting = false
-	s.connected = false
-	s.remoteSessionID = ""
 	s.access.Unlock()
-
 	if agent != nil {
 		agent.Close()
+		agent.Wait()
 	}
 }

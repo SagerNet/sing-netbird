@@ -23,6 +23,7 @@ type ClientOptions struct {
 	Logger           logger.ContextLogger
 	Dialer           N.Dialer
 	TLSConfig        *tls.Config
+	Direct           bool
 	PeerKey          key.Public
 	AuthKey          key.AuthPrivate
 	Credentials      *TokenStore
@@ -60,9 +61,6 @@ func NewClient(options ClientOptions) (*Client, error) {
 	}
 	if options.Dialer == nil {
 		options.Dialer = N.SystemDialer
-	}
-	if options.MTU == 0 {
-		options.MTU = control.DefaultMTU
 	}
 	if options.ConnectTimeout <= 0 {
 		options.ConnectTimeout = defaultConnectTimeout
@@ -116,6 +114,9 @@ func (c *Client) ServerInstanceAddress() (string, netip.Addr, error) {
 	s := c.currentSession()
 	if s == nil {
 		return "", netip.Addr{}, ErrNotConnected
+	}
+	if !c.options.Direct {
+		return s.instanceURL.String(), netip.Addr{}, nil
 	}
 	return s.instanceURL.String(), connectedIP(s.conn), nil
 }

@@ -165,11 +165,7 @@ func (c *client) discoverUPnP(ctx context.Context) wanConnection {
 				if destination.Addr.Unmap() != c.gateway.Addr {
 					return nil, E.New("unexpected UPnP gateway ", address)
 				}
-				if c.dialer != nil {
-					return c.dialer.DialContext(ctx, N.NetworkTCP, destination)
-				}
-				var dialer net.Dialer
-				return dialer.DialContext(ctx, "tcp", destination.String())
+				return c.dialer.DialContext(ctx, N.NetworkTCP, destination)
 			},
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

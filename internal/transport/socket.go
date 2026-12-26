@@ -7,27 +7,26 @@ import (
 
 	"github.com/sagernet/sing-netbird/control"
 	"github.com/sagernet/sing-netbird/internal/ice"
-	"github.com/sagernet/sing-netbird/internal/portmap"
 	"github.com/sagernet/sing-netbird/internal/routes"
 	"github.com/sagernet/sing-netbird/internal/signal"
 	"github.com/sagernet/sing-netbird/relay"
-	"github.com/sagernet/sing-wireguard"
+	wireguard "github.com/sagernet/sing-wireguard"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
 type udpSource struct {
-	mux  *ice.Mux
-	addr netip.AddrPort
+	mux      *ice.Mux
+	endpoint ice.Endpoint
 }
 
 func (s *udpSource) Identity() []byte {
-	identity, _ := netip.AddrPortFrom(s.addr.Addr().WithZone(""), s.addr.Port()).MarshalBinary()
+	identity, _ := netip.AddrPortFrom(s.endpoint.Address.Addr().WithZone(""), s.endpoint.Address.Port()).MarshalBinary()
 	return identity
 }
 
 func (s *udpSource) Reply(packet *buf.Buffer) error {
-	return s.mux.Send(s.addr, []*buf.Buffer{packet})
+	return s.mux.Send(s.endpoint, []*buf.Buffer{packet})
 }
 
 type relaySource struct {
@@ -44,68 +43,64 @@ func (s *relaySource) Reply(packet *buf.Buffer) error {
 }
 
 func (t *Transport) rebindSockets(ctx context.Context) error {
+	t.runAccess.Lock()
+	t.stopRetryLocked()
+	t.runAccess.Unlock()
 	err := t.mux.Rebind(ctx)
-	switch {
-	case err == nil && t.env.UDPDetour != nil:
-		t.env.Logger.Debug("using UDP detour for peer traffic")
-	case err == nil:
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		v4, v6 := t.mux.LocalPorts()
-		t.env.Logger.Debug("listening for peer traffic on UDP port ", t.mux.LocalPort(), " (IPv4=", v4 != 0, ", IPv6=", v6 != 0, ")")
-		if v4 != 0 {
-			pmCfg := portmap.ResolveConfig(t.env.InterfaceFinder, v4, t.env.DefaultGateway)
-			pmCfg.Description = "NetBird"
-			t.portmap.UpdateConfig(ctx, pmCfg)
-		} else {
-			t.portmap.Close()
-		}
-	case t.env.UDPDetour != nil:
-		t.env.Logger.Debug(E.Cause(err, "open UDP detour for peer traffic"))
-		t.rebindAfter(ctx, detourRetryInterval)
-		return nil
-	default:
-		return E.Cause(err, "listen for peer traffic")
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
+	if err != nil {
+		t.portmap.Update(ctx, nil)
+		t.rebindAfter(ctx, rebindRetryInterval)
+		if !t.env.Peer.IsRetryable(err) {
+			return E.Cause(err, "listen for peer traffic")
+		}
+		t.env.Logger.Debug(E.Cause(err, "open UDP sockets for peer traffic"))
+		return nil
+	}
+	if t.env.Peer.IsDetour() {
+		t.env.Logger.Debug("using UDP detour for peer traffic")
+		return nil
+	}
+	v4, v6 := t.mux.LocalPorts()
+	t.env.Logger.Debug("listening for peer traffic on UDP port ", t.mux.LocalPort(), " (IPv4=", v4 != 0, ", IPv6=", v6 != 0, ")")
+	t.portmap.Update(ctx, t.mux.Socket4())
 	return nil
 }
 
 func (t *Transport) onSocketError(ctx context.Context, err error) {
 	t.env.Logger.Debug(E.Cause(err, "read peer traffic"))
 	var delay time.Duration
-	if t.env.UDPDetour != nil {
-		delay = detourRetryInterval
+	if t.env.Peer.IsDetour() {
+		delay = rebindRetryInterval
 	}
 	t.rebindAfter(ctx, delay)
 }
 
 func (t *Transport) rebindAfter(ctx context.Context, delay time.Duration) {
 	t.runAccess.Lock()
-	rebind := t.rebind
-	t.runAccess.Unlock()
-	if rebind == nil {
+	defer t.runAccess.Unlock()
+	if ctx.Err() != nil {
 		return
 	}
-	t.wait.Go(func() {
-		if delay > 0 {
-			timer := time.NewTimer(delay)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return
-			case <-timer.C:
-			}
-		} else if ctx.Err() != nil {
-			return
-		}
+	t.stopRetryLocked()
+	rebind := t.rebind
+	t.retry = time.AfterFunc(delay, func() {
 		if err := rebind(ctx); err != nil && ctx.Err() == nil {
 			t.env.Logger.Warn(E.Cause(err, "rebind peer sockets"))
 		}
 	})
 }
 
-func (t *Transport) receiveUDP(sources []netip.AddrPort, packets []*buf.Buffer) {
+func (t *Transport) stopRetryLocked() {
+	if t.retry != nil {
+		t.retry.Stop()
+		t.retry = nil
+	}
+}
+
+func (t *Transport) receiveUDP(sources []ice.Endpoint, packets []*buf.Buffer) {
 	receive := t.receive
 	if receive == nil {
 		buf.ReleaseMulti(packets)
@@ -114,9 +109,8 @@ func (t *Transport) receiveUDP(sources []netip.AddrPort, packets []*buf.Buffer) 
 	batch := make([]wireguard.Datagram, len(packets))
 	var remote *udpSource
 	for i, packet := range packets {
-		addr := sources[i]
-		if remote == nil || remote.addr != addr {
-			remote = &udpSource{mux: t.mux, addr: addr}
+		if remote == nil || remote.endpoint != sources[i] {
+			remote = &udpSource{mux: t.mux, endpoint: sources[i]}
 		}
 		batch[i] = wireguard.Datagram{
 			Source: remote,
@@ -141,8 +135,9 @@ func (t *Transport) startRelay(ctx context.Context) error {
 	mgr, err := relay.NewManager(relay.ManagerOptions{
 		Context:       ctx,
 		Logger:        t.env.Logger,
-		Dialer:        t.env.RelayDialer,
-		TLSConfig:     t.env.TLSConfig,
+		Dialer:        t.env.Relay.Dialer,
+		TLSConfig:     t.env.Relay.TLSConfig,
+		Direct:        t.env.Relay.Direct,
 		PeerKey:       t.publicKey,
 		AuthKey:       t.authKey,
 		MTU:           t.options.MTU,
@@ -216,8 +211,8 @@ func (t *Transport) updateServers(ctx context.Context, cfg Config) {
 		AuthKey:                t.authKey,
 		AuthToken:              cfg.Servers.AuthToken,
 		Version:                t.options.Version,
-		Dialer:                 t.env.ControlDialer,
-		TLSConfig:              t.env.TLSConfig,
+		Dialer:                 t.env.Control.Dialer,
+		TLSConfig:              t.env.Control.TLSConfig,
 		Logger:                 t.env.Logger,
 		AlignedHeartbeatPeriod: desired.alignedPeriod,
 		OnReconnected:          t.notifySignalOrRelayReconnected,
@@ -305,7 +300,7 @@ func (t *Transport) handleSignalMessage(msg *signal.Message) error {
 	case signal.TypeGoIdle:
 		if p.isLazy() {
 			p.close(false)
-			t.emitPeerState(p.key, routes.ConnIdle, false)
+			t.emitPeerState(p.key, routes.ConnIdle)
 		}
 	}
 	return nil

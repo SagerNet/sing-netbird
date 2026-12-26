@@ -1,12 +1,14 @@
 package routes
 
 import (
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
 
 	"github.com/sagernet/sing-netbird/control"
 	"github.com/sagernet/sing-netbird/key"
+	"github.com/sagernet/sing/common"
 )
 
 type DynamicDomain struct {
@@ -25,79 +27,36 @@ func (d DynamicDomain) Match(name string) bool {
 	return domainMatchesPattern(normalized, d.Pattern, d.Wildcard)
 }
 
-type dynamicStore struct {
-	latest   map[string][]netip.Prefix
-	retained map[string][]netip.Prefix
-}
+type learnedPrefixes map[string][]netip.Prefix
 
-func newDynamicStore() *dynamicStore {
-	return &dynamicStore{
-		latest:   make(map[string][]netip.Prefix),
-		retained: make(map[string][]netip.Prefix),
-	}
-}
-
-func (s *dynamicStore) update(domain string, prefixes []netip.Prefix) bool {
-	key := normalizeDomain(domain)
-	if key == "" {
+func (l learnedPrefixes) set(domain string, prefixes []netip.Prefix) bool {
+	if slices.Equal(l[domain], prefixes) {
 		return false
 	}
-	normalized := normalizePrefixes(prefixes)
-	nextLatest := mergeFamilyPrefixes(s.latest[key], normalized)
-	var changed bool
-	if !slices.Equal(s.latest[key], nextLatest) {
-		if len(nextLatest) == 0 {
-			delete(s.latest, key)
-		} else {
-			s.latest[key] = nextLatest
-		}
-		changed = true
-	}
-	if len(normalized) > 0 {
-		merged := normalizePrefixes(append(slices.Clone(s.retained[key]), normalized...))
-		if !slices.Equal(s.retained[key], merged) {
-			s.retained[key] = merged
-			changed = true
-		}
-	}
-	return changed
+	l[domain] = prefixes
+	return true
 }
 
-func (s *dynamicStore) prefixesFor(pattern string, wildcard, keepRoute bool) []netip.Prefix {
-	source := s.latest
-	if keepRoute {
-		source = s.retained
-	}
-	var collected []netip.Prefix
-	for domain, prefixes := range source {
+func (l learnedPrefixes) add(domain string, prefixes []netip.Prefix) bool {
+	return l.set(domain, normalizePrefixes(append(slices.Clone(l[domain]), prefixes...)))
+}
+
+func (l learnedPrefixes) match(pattern string, wildcard bool) []netip.Prefix {
+	var matched []netip.Prefix
+	for domain, prefixes := range l {
 		if domainMatchesPattern(domain, pattern, wildcard) {
-			collected = append(collected, prefixes...)
+			matched = append(matched, prefixes...)
 		}
 	}
-	return normalizePrefixes(collected)
+	return normalizePrefixes(matched)
 }
 
-func (s *dynamicStore) prune(active []DynamicDomain) {
-	if len(active) == 0 {
-		clear(s.latest)
-		clear(s.retained)
-		return
-	}
-	matchesAny := func(domain string) bool {
-		return slices.ContainsFunc(active, func(d DynamicDomain) bool {
-			return domainMatchesPattern(domain, d.Pattern, d.Wildcard)
+func (l learnedPrefixes) retain(domains []DynamicDomain) {
+	maps.DeleteFunc(l, func(name string, _ []netip.Prefix) bool {
+		return !slices.ContainsFunc(domains, func(domain DynamicDomain) bool {
+			return domainMatchesPattern(name, domain.Pattern, domain.Wildcard)
 		})
-	}
-	for domain := range s.latest {
-		if !matchesAny(domain) {
-			delete(s.latest, domain)
-		}
-	}
-	for domain := range s.retained {
-		if !matchesAny(domain) {
-			delete(s.retained, domain)
-		}
-	}
+	})
 }
 
 func parseDomainPattern(raw string) (pattern string, wildcard bool) {
@@ -138,6 +97,12 @@ func normalizePrefixes(prefixes []netip.Prefix) []netip.Prefix {
 	return slices.Compact(out)
 }
 
+func routablePrefixes(prefixes []netip.Prefix) []netip.Prefix {
+	return common.Filter(normalizePrefixes(prefixes), func(prefix netip.Prefix) bool {
+		return prefix.Addr().IsGlobalUnicast()
+	})
+}
+
 func comparePrefixes(a, b netip.Prefix) int {
 	if cmp := a.Addr().Compare(b.Addr()); cmp != 0 {
 		return cmp
@@ -146,9 +111,6 @@ func comparePrefixes(a, b netip.Prefix) int {
 }
 
 func mergeFamilyPrefixes(existing, incoming []netip.Prefix) []netip.Prefix {
-	if len(incoming) == 0 {
-		return nil
-	}
 	var hasV4, hasV6 bool
 	for _, prefix := range incoming {
 		if prefix.Addr().Is6() {

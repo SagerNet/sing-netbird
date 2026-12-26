@@ -2,7 +2,6 @@ package netbird
 
 import (
 	"context"
-	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -11,23 +10,12 @@ import (
 	"github.com/sagernet/sing-netbird/control"
 	"github.com/sagernet/sing-netbird/internal/engine"
 	"github.com/sagernet/sing-netbird/key"
-	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
-type ExitNodeStack interface {
-	N.Dialer
-	io.Closer
-	WriteInboundBuffers([]*buf.Buffer) error
-	UpdateAddresses([]netip.Prefix) error
-}
-
-type exitStack struct {
-	ExitNodeStack
-	link engine.ExitLink
-}
+type ExitNodeStack = engine.ExitStack
 
 type exitNodeDialer struct {
 	client *Client
@@ -68,7 +56,7 @@ func (d *exitNodeDialer) dialer(ctx context.Context, destination netip.Addr) (N.
 }
 
 func (d *exitNodeDialer) resolve(n *node, destination netip.Addr) (N.Dialer, error) {
-	if n.state != StateRunning || n.view.Network == nil {
+	if !n.online || n.view.Network == nil {
 		return nil, ErrNotReady
 	}
 	if destination.IsValid() {
@@ -89,13 +77,7 @@ func (d *exitNodeDialer) resolve(n *node, destination netip.Addr) (N.Dialer, err
 	if !n.view.peerOffersExit(peerKey, destination) {
 		return nil, E.New("exit node ", d.name, " does not advertise a matching default route")
 	}
-	if n.view.isActiveDefaultExit(peerKey, destination) {
-		if n.runtime.PeerDialer == nil {
-			return nil, E.New("missing peer dialer")
-		}
-		return n.runtime.PeerDialer, nil
-	}
-	return n.exitStackFor(peerKey)
+	return n.exitStacks.Open(n.session, peerKey)
 }
 
 func (n *node) findExitPeer(name string, destination netip.Addr) (key.Public, string) {
@@ -184,51 +166,11 @@ func (s *networkView) peerOffersExit(peerKey key.Public, destination netip.Addr)
 	})
 }
 
-func (s *networkView) isActiveDefaultExit(peerKey key.Public, destination netip.Addr) bool {
-	if destination.Is6() {
-		return s.ExitNodeV6 != nil && s.ExitNodeV6.Peer == peerKey
-	}
-	if destination.Is4() {
-		return s.ExitNode != nil && s.ExitNode.Peer == peerKey
-	}
-	return (s.ExitNode != nil && s.ExitNode.Peer == peerKey) ||
-		(s.ExitNodeV6 != nil && s.ExitNodeV6.Peer == peerKey)
-}
-
-func (n *node) exitStackFor(peerKey key.Public) (ExitNodeStack, error) {
-	if stack := n.exitStacks[peerKey]; stack != nil {
-		return stack, nil
-	}
-	if n.runtime.NewExitNodeStack == nil {
-		return nil, E.New("missing exit node stack factory")
-	}
-	stack := new(exitStack)
-	device, err := n.runtime.NewExitNodeStack(n.device.Addresses, stack.link.WriteBuffers)
-	if err != nil {
-		return nil, E.Cause(err, "create stack for exit node ", peerKey)
-	}
-	stack.ExitNodeStack = device
-	if err := stack.link.Attach(n.session, peerKey, device.WriteInboundBuffers); err != nil {
-		_ = device.Close()
-		return nil, err
-	}
-	if n.exitStacks == nil {
-		n.exitStacks = make(map[key.Public]*exitStack)
-	}
-	n.exitStacks[peerKey] = stack
-	return stack, nil
-}
-
 func (n *node) pruneExitStacks(view *networkView) {
-	for peerKey, stack := range n.exitStacks {
-		stillAvailable := view.peersByKey[peerKey] != nil && view.peerOffersExit(peerKey, netip.Addr{})
-		if stillAvailable && !view.isActiveDefaultExit(peerKey, netip.Addr{}) {
-			continue
-		}
-		delete(n.exitStacks, peerKey)
-		stack.link.Detach()
-		if err := stack.Close(); err != nil {
-			n.runtime.Logger.Warn(E.Cause(err, "close stack for exit node ", peerKey))
-		}
+	err := n.exitStacks.Retain(func(peerKey key.Public) bool {
+		return view.peersByKey[peerKey] != nil && view.peerOffersExit(peerKey, netip.Addr{})
+	})
+	if err != nil {
+		n.runtime.Logger.Warn(err)
 	}
 }

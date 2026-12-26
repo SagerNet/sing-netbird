@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"maps"
+	"net"
 	"net/netip"
 	"slices"
 	"time"
@@ -18,6 +19,16 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
+const (
+	applyRetryDelay = 5 * time.Second
+	restoreDelay    = 5 * time.Second
+)
+
+type logout struct {
+	done chan struct{}
+	err  error
+}
+
 type node struct {
 	ctx     context.Context
 	options Options
@@ -26,61 +37,72 @@ type node struct {
 	routes  *routes.Manager
 	publish func(Snapshot, *engine.Session)
 
-	state       State
+	client      *Client
+	disableIPv6 bool
 	challenge   *Challenge
-	manualLogin bool
+	logout      *logout
 	err         error
 	lastError   error
-	onlineSince time.Time
-	view        networkView
-	connections map[key.Public]PeerConnection
-	selection   routes.Selection
-	exitStacks  map[key.Public]*exitStack
 
-	session      *engine.Session
-	privateKey   key.Private
-	authKey      key.AuthPrivate
-	peerKey      key.Public
-	device       InterfaceConfig
-	client       *Client
-	disableIPv6  bool
-	effectivePQ  control.PQMode
+	activeCtx    context.Context
+	cancelActive context.CancelFunc
+	active       bool
+	network      *control.NetworkMap
+	selection    routes.Selection
+	restore      <-chan time.Time
+
+	session     *engine.Session
+	peerKey     key.Public
+	effectivePQ control.PQMode
+	device      *InterfaceConfig
+	exitStacks  engine.ExitStacks
+	view        networkView
+	online      bool
+	onlineSince time.Time
+	connections map[key.Public]PeerConnection
+	domainPoll  domainPoll
+	applyErr    error
+	retry       <-chan time.Time
+
 	routeRefresh chan struct{}
 	pathRefresh  chan struct{}
 	routeTimer   *time.Timer
 	routeTimerC  <-chan time.Time
-
-	retry   <-chan time.Time
-	pending management.Event
 }
 
 func (n *node) run(c *Client) {
 	defer close(c.done)
 	defer func() {
-		n.scheduleRouteReeval(time.Time{})
 		n.leave()
 		n.challenge = nil
-		n.transition(StateSuspended)
+		n.err = net.ErrClosed
+		n.applyErr = nil
+		n.notify()
 		n.runtime.Logger.Debug("closed NetBird node")
 	}()
-	if n.state == StateStarting {
-		n.control.Login()
-	}
+	n.connect()
 	for {
 		select {
 		case <-n.ctx.Done():
 			return
 		case request := <-c.changes:
 			err := request.ctx.Err()
-			if err == nil {
+			if request.active.Err() != nil {
+				err = ErrSuspended
+			} else if err == nil {
 				err = request.apply(n)
 			}
 			request.result <- err
 		case event := <-n.control.Events():
+			if n.activeCtx == nil || n.activeCtx.Err() != nil {
+				continue
+			}
 			n.control.Apply(event)
-			n.handle(event, c.suspended.Load())
+			n.handle(event)
 		case <-n.retry:
-			n.handle(n.pending, c.suspended.Load())
+			n.converge()
+		case <-n.restore:
+			n.restoreNetwork()
 		case <-n.routeRefresh:
 			n.refreshRoutes()
 		case <-n.pathRefresh:
@@ -90,14 +112,20 @@ func (n *node) run(c *Client) {
 			n.routeTimerC = nil
 			n.refreshRoutes()
 		case <-c.wake:
-			if c.suspended.Load() {
+			if n.activeCtx != nil && (n.activeCtx.Err() != nil || c.suspended.Load()) {
 				n.suspend()
-			} else if n.state == StateSuspended {
-				n.login()
+			}
+			if n.activeCtx == nil && !c.suspended.Load() {
+				n.activeCtx, n.cancelActive = context.WithCancel(n.ctx)
+				n.runtime.Logger.Debug("resuming node")
+				n.connect()
 			}
 		case <-c.rebind:
 			n.rebind()
 		case <-c.reconnect:
+			if n.activeCtx == nil || n.activeCtx.Err() != nil {
+				continue
+			}
 			n.control.Reconnect()
 			if n.session != nil {
 				n.session.Reconnect()
@@ -108,49 +136,155 @@ func (n *node) run(c *Client) {
 }
 
 func (n *node) rebind() {
-	if n.state != StateRunning {
+	if !n.online {
 		return
 	}
-	if err := n.session.Rebind(n.ctx); err != nil {
+	if err := n.session.Rebind(n.activeCtx); err != nil {
 		n.runtime.Logger.Warn(E.Cause(err, "rebind tunnel"))
 	} else {
 		n.runtime.Logger.Debug("rebound tunnel to updated network")
 	}
 }
 
-func (n *node) transition(state State) {
-	if state != n.state {
-		switch state {
-		case StateSuspended:
-			if n.ctx.Err() == nil {
-				n.runtime.Logger.Debug("suspended node")
-			}
-		case StateStarting:
-			if n.state == StateSuspended {
-				n.runtime.Logger.Debug("resuming node")
-			} else {
-				n.runtime.Logger.Debug("starting node")
-			}
-		case StateRunning:
-			n.onlineSince = time.Now()
+func (n *node) suspend() {
+	n.cancelActive()
+	n.activeCtx, n.cancelActive = nil, nil
+	n.control.Suspend()
+	n.challenge = nil
+	if n.logout != nil {
+		n.logout.err = ErrSuspended
+		close(n.logout.done)
+		n.logout = nil
+	}
+	n.active = false
+	n.restore = nil
+	n.suspendSession()
+	n.converge()
+	n.runtime.Logger.Debug("suspended node")
+}
+
+func (n *node) suspendSession() {
+	n.online = false
+	if n.session != nil {
+		n.session.Suspend()
+		n.routes.SuspendPeers()
+	}
+}
+
+func (n *node) connect() {
+	if n.activeCtx == nil || n.logout != nil || n.err != nil {
+		n.notify()
+		return
+	}
+	registration := n.control.Registration()
+	if registration == nil {
+		n.control.Login(n.activeCtx)
+		n.notify()
+		return
+	}
+	if n.session != nil && n.peerKey != registration.PrivateKey.Public() {
+		n.leave()
+	}
+	n.converge()
+	n.control.Watch(n.activeCtx)
+	if n.network != nil && !n.active {
+		n.restore = time.After(restoreDelay)
+	}
+}
+
+func (n *node) restoreNetwork() {
+	n.restore = nil
+	n.active = true
+	if n.converge() == nil {
+		n.runtime.Logger.Debug("restored last known network")
+	}
+}
+
+func (n *node) converge() error {
+	err := n.openSession()
+	if err == nil && n.network == nil {
+		err = n.configure(InterfaceConfig{})
+	} else if err == nil {
+		var next *configuration
+		next, err = compile(n.network, n.preferences(), n.routes, &n.view)
+		if err == nil {
+			err = n.install(next)
 		}
 	}
-	n.state = state
+	n.settle(err)
 	n.notify()
+	return err
+}
+
+func (n *node) settle(err error) {
+	if err != nil {
+		if n.applyErr == nil || n.applyErr.Error() != err.Error() {
+			n.runtime.Logger.Error(err)
+		}
+		n.retry = time.After(applyRetryDelay)
+	} else {
+		if n.applyErr != nil && n.network != nil {
+			n.runtime.Logger.Debug("network configuration recovered")
+		}
+		n.retry = nil
+	}
+	n.applyErr = err
+}
+
+func (n *node) install(next *configuration) error {
+	if !n.active {
+		n.adopt(next)
+		next.device.suspended = true
+		return n.configure(next.device)
+	}
+	if err := n.session.Update(next.session); err != nil {
+		return E.Cause(err, "configure tunnel")
+	}
+	n.adopt(next)
+	n.exitStacks.Bind(n.session)
+	if err := n.configure(next.device); err != nil {
+		n.suspendSession()
+		return err
+	}
+	if err := n.session.Resume(); err != nil {
+		n.online = false
+		return E.Cause(err, "start tunnel")
+	}
+	if !n.online {
+		n.online = true
+		n.onlineSince = time.Now()
+	}
+	return nil
+}
+
+func (n *node) adopt(next *configuration) {
+	n.pruneExitStacks(&next.view)
+	n.logNetwork(next)
+	n.view = next.view
+	n.routes.RetainDomains(next.view.Plan)
+	n.pollDomains()
+	n.scheduleRouteReeval(next.view.Plan.NextReeval)
 }
 
 func (n *node) notify() {
+	if n.activeCtx == nil {
+		n.publish(Snapshot{Suspended: true}, nil)
+		return
+	}
 	snapshot := Snapshot{
-		State:         n.state,
+		active:        n.activeCtx,
+		cancel:        n.cancelActive,
+		Registered:    n.control.Registration() != nil,
+		Online:        n.online,
 		Challenge:     n.challenge,
 		Error:         n.err,
-		LastError:     n.lastError,
+		LastError:     cmp.Or(n.applyErr, n.lastError),
 		ExitSelection: n.selection.Exit,
 		networkView:   n.view,
 	}
 	var active *engine.Session
 	n.connections = nil
-	if n.state == StateRunning {
+	if n.online {
 		active = n.session
 		n.connections = n.peerConnections()
 		snapshot.OnlineSince = n.onlineSince
@@ -167,50 +301,36 @@ func (n *node) peerConnections() map[key.Public]PeerConnection {
 	return connections
 }
 
-func (n *node) selectRoutes(selection routes.Selection) error {
-	if n.view.Network == nil {
-		n.selection = selection
-	} else if err := n.apply(n.view.Network, selection, n.state == StateRunning); err != nil {
-		return err
+func (n *node) startLogout() *logout {
+	if n.logout == nil {
+		n.logout = &logout{done: make(chan struct{})}
+		n.challenge = nil
+		n.control.Logout(n.activeCtx)
+		n.notify()
 	}
-	n.notify()
-	return nil
+	return n.logout
 }
 
-func (n *node) login() {
-	n.transition(StateStarting)
-	n.control.Login()
-}
-
-func (n *node) restart(suspended bool) {
+func (n *node) restart() {
 	n.leave()
 	n.challenge = nil
-	n.manualLogin = false
 	n.err = nil
 	n.lastError = nil
-	if suspended {
-		n.transition(StateSuspended)
-	} else {
-		n.login()
-	}
+	n.connect()
 }
 
-func (n *node) handle(event management.Event, suspended bool) {
-	if update, isLastError := event.(management.LastErrorChanged); isLastError {
-		if update.Err != nil || n.pending == nil {
-			n.lastError = update.Err
+func (n *node) handle(event management.Event) {
+	switch update := event.(type) {
+	case management.LastErrorChanged:
+		n.lastError = update.Err
+		if update.Err != nil && n.restore != nil {
+			n.restoreNetwork()
+		} else {
 			n.notify()
 		}
-		return
-	}
-	_, retryingMap := n.pending.(management.MapUpdated)
-	n.pending, n.retry = nil, nil
-	var err error
-	switch update := event.(type) {
 	case management.LoginRequired:
 		previous := n.challenge
 		n.challenge = update.Challenge
-		n.manualLogin = true
 		n.lastError = nil
 		n.notify()
 		if localURL := update.Challenge.LocalURL; localURL != "" && (previous == nil || previous.LocalURL != localURL) {
@@ -223,88 +343,71 @@ func (n *node) handle(event management.Event, suspended bool) {
 		n.challenge = nil
 		n.notify()
 	case management.LoginFailed:
-		n.manualLogin = false
 		n.err = update.Err
 		n.lastError = nil
 		n.runtime.Logger.Error(E.Cause(update.Err, "login to NetBird"))
-		n.transition(StateFailed)
+		n.notify()
 	case management.Registered:
-		if n.session != nil && n.peerKey != update.PrivateKey.Public() {
-			n.leave()
-		}
-		n.manualLogin = false
 		n.lastError = nil
-		if suspended {
-			n.suspend()
-			return
-		}
-		n.transition(StateStarting)
-		var selfPQ control.PQMode
-		if update.Self != nil {
-			selfPQ = update.Self.PQMode
-		}
-		err = n.watch(update.PrivateKey, update.AuthKey, selfPQ)
+		n.connect()
 	case management.MapUpdated:
-		if suspended {
-			n.suspend()
-			return
-		}
 		if update.Network == nil || update.Network.Self == nil {
 			return
 		}
-		if err = n.ensurePQMode(update.Network.Self.PQMode); err != nil {
-			break
-		}
-		err = n.apply(update.Network, n.selection, true)
-		if err == nil {
-			if retryingMap {
-				n.runtime.Logger.Debug("network configuration recovered")
-			}
-			n.lastError = nil
-			n.transition(StateRunning)
-		}
+		n.lastError = nil
+		n.network = update.Network
+		n.active = true
+		n.restore = nil
+		n.converge()
 	case management.SessionExpired:
 		n.runtime.Logger.Info("NetBird login session expired")
-		n.restart(suspended)
+		n.restart()
+	case management.RegistrationLost:
+		n.runtime.Logger.Info("NetBird registration lost: ", update.Err)
+		n.restart()
 	case management.AccessRevoked:
 		n.runtime.Logger.Info("NetBird access revoked: ", update.Err)
-		n.restart(suspended)
-	}
-	if err != nil {
-		n.runtime.Logger.Error(err)
-		n.lastError = err
-		n.notify()
-		n.pending = event
-		n.retry = time.After(5 * time.Second)
-	}
-}
-
-func (n *node) watch(privateKey key.Private, authKey key.AuthPrivate, floor control.PQMode) error {
-	n.privateKey = privateKey
-	n.authKey = authKey
-	desiredPQ := control.EffectivePQMode(n.options.PQMode, floor)
-	if n.session != nil && (n.peerKey != privateKey.Public() || n.effectivePQ != desiredPQ) {
-		n.leave()
-	}
-	if n.session == nil {
-		if err := n.createSession(privateKey, authKey, desiredPQ); err != nil {
-			return err
+		n.restart()
+	case management.LogoutCompleted:
+		completed := n.logout
+		n.logout = nil
+		completed.err = update.Err
+		if completed.err == nil {
+			completed.err = n.control.Reset()
+			n.restart()
+		} else {
+			n.connect()
 		}
+		close(completed.done)
 	}
-	n.control.Watch()
-	return nil
 }
 
-func (n *node) createSession(privateKey key.Private, authKey key.AuthPrivate, pqMode control.PQMode) error {
+func (n *node) openSession() error {
+	registration := n.control.Registration()
+	if registration == nil || n.activeCtx == nil {
+		return nil
+	}
+	pqMode := n.options.PQMode
+	if n.network != nil {
+		pqMode = control.EffectivePQMode(pqMode, n.network.Self.PQMode)
+	} else if registration.Self != nil {
+		pqMode = control.EffectivePQMode(pqMode, registration.Self.PQMode)
+	}
+	if n.session != nil {
+		if n.effectivePQ == pqMode {
+			return nil
+		}
+		n.closeSession()
+	}
 	session, err := engine.New(engine.Options{
 		Transport: transport.Options{
 			Environment:     n.runtime.Environment,
 			Context:         n.ctx,
-			PrivateKey:      privateKey,
-			AuthKey:         authKey,
+			PrivateKey:      registration.PrivateKey,
+			AuthKey:         registration.AuthKey,
 			Version:         netbirdVersion,
 			ListenPort:      n.options.ListenPort,
-			MTU:             cmp.Or(n.options.MTU, DefaultMTU),
+			MTU:             n.options.MTU,
 			InboundHeadroom: n.runtime.InboundHeadroom,
 			OnPeerState:     n.onPeerState,
 			OnPathStatus:    n.onPathStatus,
@@ -317,32 +420,23 @@ func (n *node) createSession(privateKey key.Private, authKey key.AuthPrivate, pq
 	if err != nil {
 		return E.Cause(err, "create tunnel")
 	}
-	n.peerKey = privateKey.Public()
-	n.effectivePQ = pqMode
 	n.session = session
+	n.peerKey = registration.PrivateKey.Public()
+	n.effectivePQ = pqMode
 	n.control.SetSystemMeta(buildSystemMeta(n.options, pqMode, n.disableIPv6))
 	return nil
 }
 
-func (n *node) ensurePQMode(floor control.PQMode) error {
-	desired := control.EffectivePQMode(n.options.PQMode, floor)
-	if n.session != nil && n.effectivePQ == desired {
-		return nil
+func (n *node) closeSession() {
+	n.online = false
+	if n.session == nil {
+		return
 	}
-	if n.privateKey.IsZero() {
-		return ErrNotReady
+	if err := n.session.Close(); err != nil {
+		n.runtime.Logger.Warn(E.Cause(err, "close tunnel"))
 	}
-	if n.session != nil {
-		if err := n.session.Close(); err != nil {
-			n.runtime.Logger.Warn(E.Cause(err, "close tunnel for PQ mode update"))
-		}
-		n.session = nil
-		n.routes.ClearPeers()
-		if n.state == StateRunning {
-			n.transition(StateStarting)
-		}
-	}
-	return n.createSession(n.privateKey, n.authKey, desired)
+	n.session = nil
+	n.routes.ClearPeers()
 }
 
 func (n *node) scheduleRouteReeval(at time.Time) {
@@ -351,7 +445,7 @@ func (n *node) scheduleRouteReeval(at time.Time) {
 		n.routeTimer = nil
 		n.routeTimerC = nil
 	}
-	if at.IsZero() {
+	if at.IsZero() || !n.active {
 		return
 	}
 	delay := max(time.Until(at), time.Millisecond)
@@ -379,119 +473,44 @@ func (n *node) onPathStatus() {
 }
 
 func (n *node) refreshConnections() {
-	if n.state == StateRunning && !maps.Equal(n.connections, n.peerConnections()) {
+	if n.online && !maps.Equal(n.connections, n.peerConnections()) {
 		n.notify()
 	}
 }
 
 func (n *node) refreshRoutes() {
-	if n.state != StateRunning || n.view.Network == nil || n.session == nil {
+	if !n.online || n.applyErr != nil {
 		return
 	}
-	next, err := compile(n.view.Network, n.preferences(n.selection), n.routes, &n.view)
-	if err != nil {
-		n.runtime.Logger.Debug(E.Cause(err, "recompile routes"))
-	} else if plansEqual(n.view.Plan, next.view.Plan) && next.view.DNS == n.view.DNS {
+	next, err := compile(n.network, n.preferences(), n.routes, &n.view)
+	if err == nil && plansEqual(n.view.Plan, next.view.Plan) && next.view.DNS == n.view.DNS {
 		n.scheduleRouteReeval(next.view.Plan.NextReeval)
-	} else if err := n.applyCompiled(next, true, false); err != nil {
-		n.runtime.Logger.Warn(E.Cause(err, "apply updated routes"))
-	} else {
-		n.notify()
+		n.refreshConnections()
 		return
 	}
-	n.refreshConnections()
+	n.converge()
 }
 
-func (n *node) preferences(selection routes.Selection) preferences {
+func (n *node) preferences() preferences {
 	return preferences{
 		options:     n.options,
-		selection:   selection,
+		selection:   n.selection,
 		disableIPv6: n.disableIPv6,
 		client:      n.client,
-		session:     n.session,
 	}
-}
-
-func (n *node) apply(network *control.NetworkMap, selection routes.Selection, online bool) error {
-	resume := online && n.state != StateRunning
-	next, err := compile(network, n.preferences(selection), n.routes, &n.view)
-	if err != nil {
-		return E.Cause(err, "compile network map")
-	}
-	if err := n.applyCompiled(next, online, resume); err != nil {
-		return err
-	}
-	n.selection = selection
-	return nil
-}
-
-func (n *node) applyCompiled(next *configuration, online, resume bool) error {
-	n.pruneExitStacks(&next.view)
-	if online {
-		if err := n.session.Update(next.session); err != nil {
-			return E.Cause(err, "configure tunnel")
-		}
-		for peerKey, stack := range n.exitStacks {
-			if err := stack.link.Attach(n.session, peerKey, stack.WriteInboundBuffers); err != nil {
-				return E.Cause(err, "update exit node ", peerKey)
-			}
-		}
-		if err := n.configure(next.device); err != nil {
-			return E.Cause(err, "configure interface")
-		}
-		if resume {
-			if err := n.session.Resume(); err != nil {
-				return E.Cause(err, "start tunnel")
-			}
-			if n.view.Network != nil {
-				n.runtime.Logger.Debug("resumed node")
-			}
-		}
-	}
-	n.logNetwork(next)
-	n.view = next.view
-	n.scheduleRouteReeval(next.view.Plan.NextReeval)
-	return nil
-}
-
-func (n *node) suspend() {
-	if n.state == StateSuspended || n.state == StateFailed {
-		return
-	}
-	n.pending, n.retry = nil, nil
-	n.scheduleRouteReeval(time.Time{})
-	if n.session != nil {
-		n.session.Suspend()
-		n.routes.SuspendPeers()
-		device := n.device
-		device.suspended = true
-		if err := n.configure(device); err != nil {
-			n.runtime.Logger.Error(E.Cause(err, "suspend interface"))
-		}
-	}
-	n.control.Suspend(n.manualLogin)
-	if n.manualLogin {
-		n.transition(StateStarting)
-		return
-	}
-	n.transition(StateSuspended)
 }
 
 func (n *node) leave() {
-	n.pending, n.retry = nil, nil
-	n.scheduleRouteReeval(time.Time{})
+	n.active = false
+	n.network = nil
+	n.restore = nil
 	n.view = emptyView()
+	n.pollDomains()
+	n.scheduleRouteReeval(time.Time{})
 	n.pruneExitStacks(&n.view)
-	if n.session != nil {
-		if err := n.session.Close(); err != nil {
-			n.runtime.Logger.Warn(E.Cause(err, "close tunnel"))
-		}
-		n.session = nil
-		n.routes.ClearPeers()
-	}
-	if err := n.configure(InterfaceConfig{}); err != nil {
-		n.runtime.Logger.Error(E.Cause(err, "clear interface"))
-	}
+	n.closeSession()
+	n.routes.ClearDomains()
+	n.settle(n.configure(InterfaceConfig{}))
 }
 
 func (n *node) configure(config InterfaceConfig) error {
@@ -502,23 +521,22 @@ func (n *node) configure(config InterfaceConfig) error {
 	if config.suspended {
 		config.Routes = nil
 	}
-	if n.device.suspended == config.suspended &&
-		n.device.MTU == config.MTU &&
-		slices.Equal(n.device.Addresses, config.Addresses) &&
-		slices.Equal(n.device.Routes, config.Routes) {
+	previous := n.device
+	if previous != nil && previous.suspended == config.suspended &&
+		slices.Equal(previous.Addresses, config.Addresses) &&
+		slices.Equal(previous.Routes, config.Routes) {
 		return nil
 	}
+	n.device = nil
 	if err := n.runtime.Configure(config); err != nil {
-		return err
+		return E.Cause(err, "configure interface")
 	}
-	if !slices.Equal(n.device.Addresses, config.Addresses) {
-		for peerKey, stack := range n.exitStacks {
-			if err := stack.UpdateAddresses(config.Addresses); err != nil {
-				return E.Cause(err, "update addresses for exit node ", peerKey)
-			}
+	if previous == nil || !slices.Equal(previous.Addresses, config.Addresses) {
+		if err := n.exitStacks.UpdateAddresses(config.Addresses); err != nil {
+			return E.Cause(err, "configure exit node interfaces")
 		}
 	}
-	n.device = config
+	n.device = &config
 	return nil
 }
 

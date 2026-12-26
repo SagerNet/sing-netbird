@@ -20,13 +20,14 @@ import (
 	sigproto "github.com/sagernet/sing-netbird/internal/proto/signal"
 	"github.com/sagernet/sing-netbird/internal/routes"
 	"github.com/sagernet/sing-netbird/internal/transport"
+	"github.com/sagernet/sing-netbird/internal/underlay"
+	"github.com/sagernet/sing-netbird/internal/underlaytest"
 	"github.com/sagernet/sing-netbird/key"
 	"github.com/sagernet/sing-netbird/relay"
 	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	C "github.com/sagernet/sing/common/control"
-	"github.com/sagernet/sing/common/logger"
 
 	"github.com/coder/websocket"
 	"google.golang.org/grpc"
@@ -315,6 +316,14 @@ type loopbackPeerOpts struct {
 	relayOnly           bool
 }
 
+type isolatedNetwork struct {
+	underlay.Network
+}
+
+func (isolatedNetwork) Interfaces(context.Context) ([]C.Interface, error) {
+	return nil, nil
+}
+
 func newLoopbackPeer(t *testing.T, opts loopbackPeerOpts) *loopbackPeer {
 	t.Helper()
 	priv := key.NewPrivate()
@@ -333,23 +342,18 @@ func newLoopbackPeer(t *testing.T, opts loopbackPeerOpts) *loopbackPeer {
 		addresses: addrs,
 		packets:   make(chan []byte, 32),
 	}
-	finder := C.NewDefaultInterfaceFinder()
-	if !opts.relayOnly {
-		if err := finder.Update(); err != nil {
-			t.Fatal(err)
-		}
+	environment := underlaytest.System()
+	if opts.relayOnly {
+		environment.Peer.Network = isolatedNetwork{environment.Peer.Network}
 	}
 	sess, err := engine.New(engine.Options{
 		Transport: transport.Options{
-			Environment: transport.Environment{
-				Logger:          logger.NOP(),
-				InterfaceFinder: finder,
-				DefaultGateway:  func() netip.Addr { return netip.Addr{} },
-			},
+			Environment:         environment,
 			Context:             t.Context(),
 			PrivateKey:          priv,
 			AuthKey:             authPriv,
 			Version:             "0.66.0",
+			MTU:                 control.DefaultMTU,
 			InactivityThreshold: opts.inactivityThreshold,
 			InactivityCheck:     opts.inactivityCheck,
 		},
@@ -389,7 +393,6 @@ func (p *loopbackPeer) configure(t *testing.T, remote *loopbackPeer, servers *co
 	err = p.session.Update(engine.Config{
 		Addresses: p.addresses,
 		Policy:    pol,
-		MTU:       control.DefaultMTU,
 		Transport: transport.Config{
 			Peers: []transport.PeerConfig{{
 				Key:              remote.pub,

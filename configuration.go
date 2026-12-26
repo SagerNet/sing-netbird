@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-netbird/internal/routes"
 	"github.com/sagernet/sing-netbird/internal/transport"
 	"github.com/sagernet/sing-netbird/key"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -23,7 +24,6 @@ type preferences struct {
 	selection   routes.Selection
 	disableIPv6 bool
 	client      *Client
-	session     *engine.Session
 }
 
 type configuration struct {
@@ -82,7 +82,7 @@ func compile(network *control.NetworkMap, prefs preferences, routeMgr *routes.Ma
 	if err != nil {
 		return nil, E.Cause(err, "compile firewall policy")
 	}
-	access.InheritDynamicPrefixes(previous.policy)
+	access.SetDomainPrefixes(routeMgr.ServedPrefixes())
 	view.policy = access
 
 	if network.Self.RoutingPeerDNSResolutionEnabled && len(plan.ServerDomains) > 0 {
@@ -92,14 +92,21 @@ func compile(network *control.NetworkMap, prefs preferences, routeMgr *routes.Ma
 		}
 	}
 
-	dynamicTargets := make([]nbdns.DynamicRouteTarget, 0, len(plan.DynamicDomains))
-	for _, dd := range plan.DynamicDomains {
-		peerIP, _ := plan.PeerOverlayIP(dd.ActivePeer, false)
-		dynamicTargets = append(dynamicTargets, nbdns.DynamicRouteTarget{
-			Pattern:  dd.Pattern,
-			Wildcard: dd.Wildcard,
-			PeerIP:   peerIP,
+	var (
+		dynamicTargets []nbdns.DynamicRouteTarget
+		eagerPeers     map[key.Public]bool
+	)
+	if network.Self.RoutingPeerDNSResolutionEnabled {
+		dynamicTargets = common.Map(plan.DynamicDomains, func(domain routes.DynamicDomain) nbdns.DynamicRouteTarget {
+			peerIP, _ := plan.PeerOverlayIP(domain.ActivePeer, false)
+			return nbdns.DynamicRouteTarget{
+				RouteID:  domain.Route.ID,
+				Pattern:  domain.Pattern,
+				Wildcard: domain.Wildcard,
+				PeerIP:   peerIP,
+			}
 		})
+		eagerPeers = collectForwarderPeers(plan)
 	}
 
 	var selfDNSIP netip.Addr
@@ -109,6 +116,7 @@ func compile(network *control.NetworkMap, prefs preferences, routeMgr *routes.Ma
 
 	view.DNS = nbdns.New(network, nbdns.Options{
 		SelfDNSIP:     selfDNSIP,
+		DisableIPv6:   prefs.disableIPv6 || !network.Self.AddressV6.IsValid(),
 		DynamicRoutes: dynamicTargets,
 		Previous:      previous.DNS,
 		Dialer: func(address netip.Addr) N.Dialer {
@@ -141,9 +149,7 @@ func compile(network *control.NetworkMap, prefs preferences, routeMgr *routes.Ma
 		},
 	})
 
-	mtu := cmp.Or(prefs.options.MTU, network.Self.MTU, DefaultMTU)
 	haGroups := buildHAGroups(network, prefs.selection.DisabledNetworks)
-	eagerPeers := collectForwarderPeers(plan)
 
 	transportPeers := make([]transport.PeerConfig, 0, len(network.Peers))
 	for _, peer := range network.Peers {
@@ -171,7 +177,6 @@ func compile(network *control.NetworkMap, prefs preferences, routeMgr *routes.Ma
 	next.session = engine.Config{
 		Addresses:     plan.Addresses,
 		Policy:        access,
-		MTU:           mtu,
 		EnableRouting: len(plan.ServerRoutes) > 0,
 		ForwarderPort: view.forwarderPort,
 		Transport: transport.Config{
@@ -188,7 +193,6 @@ func compile(network *control.NetworkMap, prefs preferences, routeMgr *routes.Ma
 	next.device = InterfaceConfig{
 		Addresses: plan.Addresses,
 		Routes:    plan.InterfaceRoutes,
-		MTU:       mtu,
 	}
 	next.routeChanges = diffRoutes(previous.Plan, plan)
 	return next, nil

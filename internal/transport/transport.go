@@ -2,8 +2,6 @@ package transport
 
 import (
 	"context"
-	"crypto/tls"
-	"net"
 	"net/netip"
 	"slices"
 	"sync"
@@ -16,42 +14,29 @@ import (
 	"github.com/sagernet/sing-netbird/internal/pqkem"
 	"github.com/sagernet/sing-netbird/internal/routes"
 	"github.com/sagernet/sing-netbird/internal/signal"
+	"github.com/sagernet/sing-netbird/internal/turn"
+	"github.com/sagernet/sing-netbird/internal/underlay"
 	"github.com/sagernet/sing-netbird/key"
 	"github.com/sagernet/sing-netbird/relay"
-	"github.com/sagernet/sing-wireguard"
-	"github.com/sagernet/sing-wireguard/udp"
-	C "github.com/sagernet/sing/common/control"
+	wireguard "github.com/sagernet/sing-wireguard"
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
-	N "github.com/sagernet/sing/common/network"
 )
 
 const (
-	PacketFrontHeadroom = wireguard.HeaderSize + relay.PacketHeadroom
-	PacketRearHeadroom  = wireguard.Tailroom
+	packetFrontHeadroom = max(relay.PacketHeadroom, turn.PacketFrontHeadroom)
+	PacketFrontHeadroom = wireguard.HeaderSize + packetFrontHeadroom
+	PacketRearHeadroom  = wireguard.Tailroom + turn.PacketRearHeadroom
 
 	defaultConnectTimeout    = 45 * time.Second
 	defaultInactivityPeriod  = 15 * time.Minute
 	defaultInactivityCheck   = 30 * time.Second
 	defaultIdleConnectExpiry = time.Minute
-	detourRetryInterval      = 5 * time.Second
+	rebindRetryInterval      = 5 * time.Second
 )
 
-type Environment struct {
-	Logger          logger.ContextLogger
-	ControlDialer   N.Dialer
-	RelayDialer     N.Dialer
-	DirectDialer    N.Dialer
-	Lookup          func(context.Context, string) ([]netip.Addr, error)
-	TLSConfig       *tls.Config
-	ListenPacket    func(context.Context, string, netip.AddrPort) (net.PacketConn, error)
-	UDPListener     udp.Listener
-	UDPDetour       N.Dialer
-	InterfaceFinder C.InterfaceFinder
-	DefaultGateway  func() netip.Addr
-}
-
 type Options struct {
-	Environment
+	underlay.Environment
 	Context             context.Context
 	PrivateKey          key.Private
 	AuthKey             key.AuthPrivate
@@ -64,10 +49,10 @@ type Options struct {
 	ConnectTimeout      time.Duration
 	PQManager           *pqkem.Manager
 
-	OnPeerState      func(peer key.Public, state routes.PeerState)
-	OnPathStatus     func()
-	OnSendInitiation func(peer key.Public) bool
-	OnAuthenticated  func(peer key.Public)
+	OnPeerState     func(peer key.Public, state routes.PeerState)
+	OnPathStatus    func()
+	OnAuthenticated func(peer key.Public)
+	LastActivity    func(peer key.Public) time.Time
 }
 
 type PeerConfig struct {
@@ -114,12 +99,11 @@ type pendingUpdate struct {
 
 type Transport struct {
 	ctx        context.Context
-	env        Environment
+	env        underlay.Environment
 	options    Options
 	privateKey key.Private
 	publicKey  key.Public
 	authKey    key.AuthPrivate
-	mtu        int
 	headroom   int
 
 	mux     *ice.Mux
@@ -131,6 +115,7 @@ type Transport struct {
 	runCancel context.CancelFunc
 	receive   func([]wireguard.Datagram)
 	rebind    func(context.Context) error
+	retry     *time.Timer
 	wait      sync.WaitGroup
 
 	signalAccess sync.Mutex
@@ -159,18 +144,6 @@ func New(options Options) *Transport {
 	if options.Logger == nil {
 		options.Logger = logger.NOP()
 	}
-	if options.DirectDialer == nil {
-		options.DirectDialer = N.SystemDialer
-	}
-	if options.ControlDialer == nil {
-		options.ControlDialer = options.DirectDialer
-	}
-	if options.RelayDialer == nil {
-		options.RelayDialer = options.DirectDialer
-	}
-	if options.MTU == 0 {
-		options.MTU = control.DefaultMTU
-	}
 	if options.ConnectTimeout <= 0 {
 		options.ConnectTimeout = defaultConnectTimeout
 	}
@@ -182,7 +155,6 @@ func New(options Options) *Transport {
 	}
 
 	headroom := max(0, options.InboundHeadroom-wireguard.HeaderSize)
-	mtu := max(1500, int(options.MTU)+wireguard.HeaderSize+wireguard.Tailroom+64)
 
 	t := &Transport{
 		ctx:        options.Context,
@@ -191,7 +163,6 @@ func New(options Options) *Transport {
 		privateKey: options.PrivateKey,
 		publicKey:  options.PrivateKey.Public(),
 		authKey:    options.AuthKey,
-		mtu:        mtu,
 		headroom:   headroom,
 		haByPeer:   make(map[key.Public][]string),
 		haPeers:    make(map[string][]key.Public),
@@ -200,21 +171,19 @@ func New(options Options) *Transport {
 
 	t.mux = ice.NewMux(ice.MuxOptions{
 		Logger:          options.Logger,
-		Listener:        options.UDPListener,
-		Detour:          options.UDPDetour,
+		Path:            options.Peer.Path,
+		Network:         options.Peer.Network,
+		Relay:           options.Relay,
 		ListenPort:      options.ListenPort,
-		MTU:             mtu,
+		MTU:             int(options.MTU) + wireguard.HeaderSize + wireguard.Tailroom + 64,
 		InboundHeadroom: options.InboundHeadroom,
 		OnPackets:       t.receiveUDP,
 		OnSocketError:   t.onSocketError,
 	})
 	t.portmap = portmap.NewManager(portmap.ManagerOptions{
-		InterfaceFinder: options.InterfaceFinder,
-		ListenPacket:    options.ListenPacket,
-		DirectDialer:    options.DirectDialer,
-		DefaultGateway:  options.DefaultGateway,
-		Description:     "NetBird",
-		Logger:          options.Logger,
+		Network:     options.Peer.Network,
+		Description: "NetBird",
+		Logger:      options.Logger,
 	})
 	return t
 }
@@ -251,7 +220,7 @@ func (t *Transport) Resume(receive func([]wireguard.Datagram), rebind func(conte
 		if !p.isLazy() {
 			p.open(runCtx, nil)
 		} else {
-			t.emitPeerState(p.key, routes.ConnIdle, false)
+			t.emitPeerState(p.key, routes.ConnIdle)
 		}
 	}
 
@@ -288,7 +257,7 @@ func (t *Transport) Suspend() {
 
 	for _, p := range t.peers.Load().byKey {
 		if p.isLazy() {
-			t.emitPeerState(p.key, routes.ConnIdle, false)
+			t.emitPeerState(p.key, routes.ConnIdle)
 		}
 	}
 }
@@ -321,6 +290,7 @@ func (t *Transport) Reconnect() {
 	if mgr := t.currentRelay(); mgr != nil {
 		mgr.Reconnect()
 	}
+	t.mux.ResetRelays()
 }
 
 func (t *Transport) LocalPort() uint16 {
@@ -393,7 +363,7 @@ func (t *Transport) Commit() {
 	}
 	for _, p := range removed {
 		p.close(false)
-		t.emitPeerState(p.key, routes.ConnDisconnected, false)
+		t.emitPeerState(p.key, routes.ConnDisconnected)
 	}
 
 	t.runAccess.Lock()
@@ -416,7 +386,7 @@ func (t *Transport) Commit() {
 			if t.hasActiveHAGroupPeer(p.key) {
 				p.open(runCtx, nil)
 			} else {
-				t.emitPeerState(p.key, routes.ConnIdle, false)
+				t.emitPeerState(p.key, routes.ConnIdle)
 			}
 		}
 	}
@@ -445,14 +415,6 @@ func (t *Transport) RecoverPQ(peerKey key.Public) {
 	}
 }
 
-func (t *Transport) ClearPendingInitiation(peerKey key.Public) bool {
-	p := t.peers.Load().byKey[peerKey]
-	if p == nil {
-		return false
-	}
-	return p.clearPendingFirstPacket()
-}
-
 func (t *Transport) PathInfo(peerKey key.Public) PathInfo {
 	p := t.peers.Load().byKey[peerKey]
 	if p == nil {
@@ -469,26 +431,21 @@ func (t *Transport) PeerConnected(peerKey key.Public) (known, connected bool) {
 	return true, p.isConnected()
 }
 
-func (t *Transport) emitPeerState(peerKey key.Public, status routes.ConnStatus, relayed bool) {
+func (t *Transport) emitPeerState(peerKey key.Public, status routes.ConnStatus) {
 	if t.options.OnPeerState == nil {
 		return
 	}
 	if status == routes.ConnConnecting && !t.isRunning() {
 		return
 	}
-	var latency, noise time.Duration
+	state := routes.PeerState{Status: status}
 	if status == routes.ConnConnected {
 		if p := t.peers.Load().byKey[peerKey]; p != nil {
 			info := p.pathInfo()
-			latency, noise = info.Latency, info.LatencyNoise
+			state.Relayed, state.Latency, state.LatencyNoise = info.Relayed, info.Latency, info.LatencyNoise
 		}
 	}
-	t.options.OnPeerState(peerKey, routes.PeerState{
-		Status:       status,
-		Relayed:      relayed,
-		Latency:      latency,
-		LatencyNoise: noise,
-	})
+	t.options.OnPeerState(peerKey, state)
 }
 
 func (t *Transport) notifyPathStatus() {
@@ -525,6 +482,23 @@ func (t *Transport) stunServers() []control.HostConfig {
 		return slices.Clone(t.cfg.Servers.STUNs)
 	}
 	return nil
+}
+
+func (t *Transport) turnServers() []turn.Server {
+	servers := t.currentConfig().Servers
+	if servers == nil {
+		return nil
+	}
+	var parsed []turn.Server
+	for _, config := range servers.TURNs {
+		server, err := turn.ParseServer(config)
+		if err != nil {
+			t.env.Logger.Debug(E.Cause(err, "ignore TURN server"))
+			continue
+		}
+		parsed = append(parsed, server)
+	}
+	return parsed
 }
 
 func (t *Transport) overlayPrefixes() []netip.Prefix {

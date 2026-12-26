@@ -15,12 +15,14 @@ import (
 	"github.com/sagernet/sing-netbird/control"
 	nbdns "github.com/sagernet/sing-netbird/internal/dns"
 	"github.com/sagernet/sing-netbird/internal/engine"
+	"github.com/sagernet/sing-netbird/internal/identity"
 	"github.com/sagernet/sing-netbird/internal/management"
 	"github.com/sagernet/sing-netbird/internal/routes"
 	"github.com/sagernet/sing-netbird/internal/transport"
 	"github.com/sagernet/sing-netbird/internal/tunnel"
+	"github.com/sagernet/sing-netbird/internal/underlay"
 	"github.com/sagernet/sing-netbird/key"
-	"github.com/sagernet/sing-tun"
+	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	C "github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -32,13 +34,17 @@ import (
 
 const (
 	DefaultManagementURL = management.DefaultManagementURL
-	DefaultMTU           = tunnel.DefaultMTU
+	DefaultMTU           = control.DefaultMTU
+	MaxMTU               = control.MaxMTU
 	PacketFrontHeadroom  = transport.PacketFrontHeadroom
 	PacketRearHeadroom   = transport.PacketRearHeadroom
 )
 
 type (
-	Environment     = transport.Environment
+	Environment     = underlay.Environment
+	Host            = underlay.Host
+	Service         = underlay.Service
+	PeerEnvironment = underlay.Peer
 	Challenge       = management.Challenge
 	DeviceCode      = management.DeviceCode
 	DeviceLogin     = management.DeviceLogin
@@ -71,13 +77,17 @@ const (
 
 var (
 	ErrNotReady           = E.New("NetBird is not ready yet")
+	ErrSuspended          = E.Cause(context.Canceled, "NetBird endpoint suspended")
 	ErrNoPendingChallenge = management.ErrNoPendingChallenge
 )
+
+func NormalizeManagementURL(managementURL string) string {
+	return identity.NormalizeManagementURL(managementURL)
+}
 
 type InterfaceConfig struct {
 	Addresses []netip.Prefix
 	Routes    []netip.Prefix
-	MTU       uint16
 	suspended bool
 }
 
@@ -103,6 +113,7 @@ type StartOptions struct {
 	PeerDialer       N.Dialer
 	InboundHeadroom  int
 	ExchangeDNS      func(ctx context.Context, query *dns.Msg) (*dns.Msg, error)
+	Lookup           func(ctx context.Context, domain string) ([]netip.Addr, error)
 	Configure        func(InterfaceConfig) error
 	WriteInbound     func([]*buf.Buffer) error
 	NewOutboundQueue func(func([]*buf.Buffer)) *tun.OutboundQueue
@@ -133,6 +144,7 @@ type publication struct {
 }
 
 type change struct {
+	active context.Context
 	ctx    context.Context
 	apply  func(*node) error
 	result chan error
@@ -141,6 +153,7 @@ type change struct {
 func NewClient(options Options) *Client {
 	options.ExitNode = strings.TrimSpace(options.ExitNode)
 	options.ManagementURL = cmp.Or(options.ManagementURL, DefaultManagementURL)
+	options.MTU = cmp.Or(options.MTU, DefaultMTU)
 	if options.Hostname == "" {
 		hostname, _ := os.Hostname()
 		options.Hostname = cmp.Or(strings.TrimSpace(hostname), options.AppName)
@@ -167,23 +180,6 @@ func (c *Client) Start(ctx context.Context, options StartOptions) error {
 	if options.Logger == nil {
 		options.Logger = logger.NOP()
 	}
-	if options.DirectDialer == nil {
-		options.DirectDialer = N.SystemDialer
-	}
-	if options.ControlDialer == nil {
-		options.ControlDialer = options.DirectDialer
-	}
-	if options.RelayDialer == nil {
-		options.RelayDialer = options.DirectDialer
-	}
-	if options.InterfaceFinder == nil {
-		options.InterfaceFinder = C.NewDefaultInterfaceFinder()
-	}
-	if options.Lookup == nil {
-		options.Lookup = func(lookupCtx context.Context, host string) ([]netip.Addr, error) {
-			return net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)
-		}
-	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	disableIPv6 := c.options.SystemInterface && !systemIPv6Available()
@@ -196,9 +192,10 @@ func (c *Client) Start(ctx context.Context, options StartOptions) error {
 		DeviceLogin:    c.options.DeviceLogin,
 		SystemMeta:     meta,
 		DNSLabels:      c.options.DNSLabels,
-		Dialer:         options.ControlDialer,
-		TLSConfig:      options.TLSConfig,
+		Dialer:         options.Control.Dialer,
+		TLSConfig:      options.Control.TLSConfig,
 		Logger:         options.Logger,
+		Host:           options.Host,
 	})
 	if err != nil {
 		cancel()
@@ -210,23 +207,27 @@ func (c *Client) Start(ctx context.Context, options StartOptions) error {
 			return c.ExchangeDNS(qctx, query, true)
 		}
 	}
+	if options.Lookup == nil {
+		options.Lookup = options.Host.Lookup
+	}
 	c.cancel = cancel
 	c.control = session
 	c.runtime = options
 	c.dnsServer = nbdns.NewServer(ctx, c.exchangeForwardedDNS)
 
 	var interfaceAccess sync.Mutex
-	interfaces := options.InterfaceFinder.Interfaces()
-	element := options.InterfaceFinder.RegisterInterfaceUpdateCallback(func(updated []C.Interface) {
+	interfaces := options.Host.InterfaceFinder.Interfaces()
+	element := options.Host.InterfaceFinder.RegisterInterfaceUpdateCallback(func(updated []C.Interface) {
 		interfaceAccess.Lock()
 		changed := !slices.EqualFunc(interfaces, updated, C.Interface.Equals)
 		interfaces = updated
 		interfaceAccess.Unlock()
 		if changed {
 			c.Rebind()
+			session.RefreshSystemMeta()
 		}
 	})
-	c.unwatch = func() { options.InterfaceFinder.UnregisterInterfaceUpdateCallback(element) }
+	c.unwatch = func() { options.Host.InterfaceFinder.UnregisterInterfaceUpdateCallback(element) }
 
 	routeMgr := routes.NewManager(routes.Options{
 		DisableIPv6: disableIPv6,
@@ -239,18 +240,19 @@ func (c *Client) Start(ctx context.Context, options StartOptions) error {
 		routes:       routeMgr,
 		publish:      c.publish,
 		view:         emptyView(),
+		device:       new(InterfaceConfig),
 		selection:    routes.Selection{Exit: ExitSelection{Name: c.options.ExitNode}},
+		exitStacks:   engine.ExitStacks{New: options.NewExitNodeStack},
 		client:       c,
 		disableIPv6:  disableIPv6,
 		effectivePQ:  c.options.PQMode,
 		routeRefresh: make(chan struct{}, 1),
 		pathRefresh:  make(chan struct{}, 1),
 	}
-	if c.suspended.Load() {
-		n.transition(StateSuspended)
-	} else {
-		n.transition(StateStarting)
+	if !c.suspended.Load() {
+		n.activeCtx, n.cancelActive = context.WithCancel(ctx)
 	}
+	n.notify()
 	c.started.Store(true)
 	go n.run(c)
 	return nil
@@ -267,7 +269,16 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) Snapshot() *Snapshot {
-	return c.current.Load().snapshot
+	return c.published().snapshot
+}
+
+func (c *Client) published() *publication {
+	current := c.current.Load()
+	snapshot := current.snapshot
+	if snapshot.active != nil && snapshot.active.Err() != nil {
+		return &publication{snapshot: &Snapshot{Suspended: true, Changed: snapshot.Changed}}
+	}
+	return current
 }
 
 func (c *Client) publish(next Snapshot, session *engine.Session) {
@@ -284,12 +295,18 @@ func (c *Client) change(ctx context.Context, apply func(*node) error) error {
 	if !c.started.Load() {
 		return ErrNotReady
 	}
-	request := change{ctx: ctx, apply: apply, result: make(chan error, 1)}
+	active := c.Snapshot().active
+	if active == nil {
+		return ErrSuspended
+	}
+	request := change{active: active, ctx: ctx, apply: apply, result: make(chan error, 1)}
 	select {
 	case <-c.done:
 		return net.ErrClosed
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-active.Done():
+		return ErrSuspended
 	case c.changes <- request:
 	}
 	select {
@@ -298,18 +315,6 @@ func (c *Client) change(ctx context.Context, apply func(*node) error) error {
 	case err := <-request.result:
 		return err
 	}
-}
-
-func (c *Client) CancelChallenge(id string) error {
-	return c.change(context.Background(), func(n *node) error {
-		if n.challenge == nil || n.challenge.ID != id {
-			return ErrNoPendingChallenge
-		}
-		n.challenge.Cancel()
-		n.challenge = nil
-		n.notify()
-		return nil
-	})
 }
 
 func (c *Client) RequestDeviceCode(ctx context.Context, id string) error {
@@ -345,9 +350,8 @@ func (c *Client) SetExitNode(ctx context.Context, exit ExitSelection) error {
 				return E.New("peer does not offer exit node: ", exit.Peer)
 			}
 		}
-		selection := n.selection
-		selection.Exit = exit
-		return n.selectRoutes(selection)
+		n.selection.Exit = exit
+		return n.converge()
 	})
 }
 
@@ -356,44 +360,57 @@ func (c *Client) SetNetworks(ctx context.Context, ids []string, enabled bool) er
 		if n.view.Network == nil {
 			return ErrNotReady
 		}
-		selection := n.selection
-		selection.DisabledNetworks = make(map[string]bool)
-		maps.Copy(selection.DisabledNetworks, n.selection.DisabledNetworks)
+		disabled := make(map[string]bool)
+		maps.Copy(disabled, n.selection.DisabledNetworks)
 		for _, id := range ids {
 			if !slices.ContainsFunc(n.view.Plan.Networks, func(network Network) bool { return network.ID == id }) {
 				return E.New("network not found: ", id)
 			}
 			if enabled {
-				delete(selection.DisabledNetworks, id)
+				delete(disabled, id)
 			} else {
-				selection.DisabledNetworks[id] = true
+				disabled[id] = true
 			}
 		}
-		return n.selectRoutes(selection)
+		n.selection.DisabledNetworks = disabled
+		return n.converge()
 	})
 }
 
 func (c *Client) Login(ctx context.Context) error {
 	return c.change(ctx, func(n *node) error {
-		if n.state == StateFailed {
-			n.restart(c.suspended.Load())
+		if n.logout != nil || n.control.Registration() != nil {
+			return nil
 		}
+		n.err = nil
+		n.lastError = nil
+		n.control.Login(n.activeCtx)
+		n.notify()
 		return nil
 	})
 }
 
 func (c *Client) Logout(ctx context.Context) error {
-	return c.change(ctx, func(n *node) error {
-		loggedOut, err := n.control.Logout(ctx)
-		if loggedOut {
-			n.restart(c.suspended.Load())
-		}
-		return err
+	var logout *logout
+	err := c.change(ctx, func(n *node) error {
+		logout = n.startLogout()
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return net.ErrClosed
+	case <-logout.done:
+		return logout.err
+	}
 }
 
 func (c *Client) ActivatePeer(publicKey key.Public) {
-	if session := c.current.Load().session; session != nil {
+	if session := c.published().session; session != nil {
 		session.ActivatePeer(publicKey)
 	}
 }
@@ -421,36 +438,35 @@ func (c *Client) Reconnect() {
 }
 
 func (c *Client) SetSuspended(suspended bool) {
-	if c.suspended.Load() != suspended && c.suspended.Swap(suspended) != suspended {
-		select {
-		case c.wake <- struct{}{}:
-		default:
+	if c.suspended.Swap(suspended) == suspended {
+		return
+	}
+	if suspended {
+		if cancel := c.current.Load().snapshot.cancel; cancel != nil {
+			cancel()
 		}
+	}
+	select {
+	case c.wake <- struct{}{}:
+	default:
 	}
 }
 
-func (c *Client) Resume(ctx context.Context) error {
-	for {
-		c.SetSuspended(false)
-		snapshot := c.Snapshot()
-		if snapshot.State == StateRunning {
-			return nil
-		}
-		if snapshot.Error != nil {
-			return snapshot.Error
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-c.done:
-			return net.ErrClosed
-		case <-snapshot.Changed:
-		}
+func (c *Client) ActiveContext(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	active := c.Snapshot().active
+	if active == nil {
+		return nil, nil, ErrSuspended
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(active, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}, nil
 }
 
 func (c *Client) OutboundQueue(destination netip.Addr) *tun.OutboundQueue {
-	session := c.current.Load().session
+	session := c.published().session
 	if session == nil {
 		return nil
 	}
@@ -458,7 +474,7 @@ func (c *Client) OutboundQueue(destination netip.Addr) *tun.OutboundQueue {
 }
 
 func (c *Client) WriteBuffers(packets []*buf.Buffer) {
-	session := c.current.Load().session
+	session := c.published().session
 	if session == nil {
 		buf.ReleaseMulti(packets)
 		return
@@ -467,7 +483,7 @@ func (c *Client) WriteBuffers(packets []*buf.Buffer) {
 }
 
 func (c *Client) WritePackets(packets [][]byte) {
-	session := c.current.Load().session
+	session := c.published().session
 	if session == nil {
 		return
 	}
@@ -475,7 +491,7 @@ func (c *Client) WritePackets(packets [][]byte) {
 }
 
 func (c *Client) Stats(publicKey key.Public) Stats {
-	session := c.current.Load().session
+	session := c.published().session
 	if session == nil {
 		return Stats{}
 	}

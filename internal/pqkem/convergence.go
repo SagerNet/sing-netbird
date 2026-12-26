@@ -124,7 +124,7 @@ func (m *Manager) processOffer(remote key.Public, offer *OfferMsg, via string, s
 	m.capable[remote] = true
 	m.access.Unlock()
 
-	if err := m.applyPSK(remote, gen, psk, via == viaDataPathLabel); err != nil {
+	if err := m.applyPSK(remote, gen, psk); err != nil {
 		m.access.Lock()
 		if cur := m.exchanges[remote]; cur != nil && cur.id == offer.ExchangeID {
 			delete(m.exchanges, remote)
@@ -187,7 +187,7 @@ func (m *Manager) processAnswer(remote key.Public, answer *AnswerMsg, via string
 	m.capable[remote] = true
 	m.access.Unlock()
 
-	if err := m.applyPSK(remote, gen, psk, via == viaDataPathLabel); err != nil {
+	if err := m.applyPSK(remote, gen, psk); err != nil {
 		m.access.Lock()
 		if c := m.exchanges[remote]; c != nil && c.id == answer.ExchangeID {
 			m.dropExchangeLocked(remote, c)
@@ -262,7 +262,7 @@ func (m *Manager) initiatorLoop(ctx context.Context, remote key.Public, id Excha
 	}
 }
 
-func (m *Manager) applyPSK(remote key.Public, gen uint64, psk PSK, rotation bool) error {
+func (m *Manager) applyPSK(remote key.Public, gen uint64, psk PSK) error {
 	if m.callbacks == nil {
 		return nil
 	}
@@ -272,7 +272,7 @@ func (m *Manager) applyPSK(remote key.Public, gen uint64, psk PSK, rotation bool
 		return nil
 	}
 	m.appliedGen[remote] = gen
-	return m.callbacks.OnNewPSKReady(remote, gen, psk, rotation)
+	return m.callbacks.OnNewPSKReady(remote, psk)
 }
 
 func (m *Manager) notifyDowngraded(remote key.Public, fallback PSK) {

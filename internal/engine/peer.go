@@ -2,18 +2,23 @@ package engine
 
 import (
 	"net/netip"
+	"sync/atomic"
+	"time"
 
-	"github.com/sagernet/sing-netbird/internal/transport"
 	"github.com/sagernet/sing-netbird/internal/tunnel"
 	"github.com/sagernet/sing-netbird/key"
-	"github.com/sagernet/sing-tun"
+	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	wireguard "github.com/sagernet/sing-wireguard"
 	"github.com/sagernet/sing/common/buf"
 )
 
+type Peer = wireguard.Peer[*peerState]
+
 type peerState struct {
-	path   *transport.Peer
-	tunnel tunnel.Peer
+	tunnel     tunnel.Peer
+	exit       atomic.Pointer[exitStack]
+	pqVerified atomic.Bool
 }
 
 func (s *Session) isLocalAddress(destination netip.Addr) bool {
@@ -43,7 +48,7 @@ func (s *Session) replyUnmatched(unmatched []*buf.Buffer) {
 	}
 	defer buf.ReleaseMulti(unmatched)
 	network := s.network.Load()
-	if network == nil || s.writeInbound == nil {
+	if network == nil {
 		return
 	}
 	var replies []*buf.Buffer
@@ -72,4 +77,12 @@ func (s *Session) Stats(peerKey key.Public) tunnel.Stats {
 		return tunnel.Stats{}
 	}
 	return entry.State().tunnel.Stats(entry.Active())
+}
+
+func (s *Session) lastActivity(peerKey key.Public) time.Time {
+	entry := s.device.Peer(peerKey)
+	if entry == nil {
+		return time.Time{}
+	}
+	return entry.State().tunnel.LastActivity()
 }

@@ -8,15 +8,15 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-netbird/internal/ice"
 	"github.com/sagernet/sing-netbird/internal/routes"
 	"github.com/sagernet/sing-netbird/internal/signal"
+	"github.com/sagernet/sing-netbird/internal/turn"
 	"github.com/sagernet/sing-netbird/key"
 	"github.com/sagernet/sing-netbird/relay"
-	"github.com/sagernet/sing-wireguard"
+	wireguard "github.com/sagernet/sing-wireguard"
 	"github.com/sagernet/sing/common/buf"
 )
 
@@ -24,6 +24,7 @@ type PathPriority uint8
 
 const (
 	PathNone PathPriority = iota
+	PathICETURN
 	PathRelay
 	PathICEP2P
 )
@@ -34,13 +35,12 @@ const (
 	guardPartialRetries = 3
 	guardHourlyInterval = time.Hour
 	maxBufferedCands    = 16
+	turnFallbackDelay   = 3 * time.Second
 )
 
 type Peer struct {
 	transport *Transport
 	key       key.Public
-
-	lastDataActivity atomic.Int64
 
 	access              sync.Mutex
 	config              PeerConfig
@@ -58,7 +58,7 @@ type Peer struct {
 	pathlessSince       time.Time
 	unreachable         bool
 	iceConnected        bool
-	iceRemote           netip.AddrPort
+	iceEndpoint         ice.Endpoint
 	icePair             ice.CandidatePair
 	relayConn           *relay.PeerConn
 	relayConnected      bool
@@ -84,19 +84,7 @@ func newPeer(t *Transport, config PeerConfig) *Peer {
 }
 
 func (p *Peer) FrontHeadroom() int {
-	return PacketFrontHeadroom - wireguard.HeaderSize
-}
-
-func (p *Peer) RecordDataActivity() {
-	p.lastDataActivity.Store(time.Now().UnixNano())
-}
-
-func (p *Peer) LastDataActivity() time.Time {
-	ns := p.lastDataActivity.Load()
-	if ns == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, ns)
+	return packetFrontHeadroom
 }
 
 func (p *Peer) updateConfig(config PeerConfig, lazy bool) {
@@ -139,10 +127,16 @@ func (p *Peer) pathInfo() PathInfo {
 		LatencyNoise: p.latencyNoise,
 	}
 	switch p.priority {
-	case PathICEP2P:
-		info.Endpoint = p.iceRemote
+	case PathICEP2P, PathICETURN:
+		info.Endpoint = p.iceEndpoint.Address
 		info.LocalType = p.icePair.Local.Type
 		info.RemoteType = p.icePair.Remote.Type
+		info.Relayed = p.icePair.IsRelayed()
+		if p.iceEndpoint.Relay != nil {
+			info.RelayServer = p.iceEndpoint.Relay.Server().String()
+		} else if info.Relayed {
+			info.RelayServer = "turn:" + p.iceEndpoint.Address.String()
+		}
 	case PathRelay:
 		info.Relayed = true
 		info.RelayServer = p.relayServer
@@ -180,17 +174,9 @@ func (p *Peer) overlayV4() (netip.Addr, bool) {
 }
 
 func (p *Peer) SendInitiation(packet *buf.Buffer) error {
-	if p.transport.options.OnSendInitiation != nil && p.transport.options.OnSendInitiation(p.key) {
-		packet.Release()
-		return nil
-	}
-
 	p.access.Lock()
-	opened := p.opened
-	priority := p.priority
-	p.access.Unlock()
-
-	if !opened {
+	if !p.opened {
+		p.access.Unlock()
 		raw := bytes.Clone(packet.Bytes())
 		packet.Release()
 		p.transport.runAccess.Lock()
@@ -205,12 +191,9 @@ func (p *Peer) SendInitiation(packet *buf.Buffer) error {
 		return nil
 	}
 
-	if priority == PathNone {
-		p.access.Lock()
+	if p.priority == PathNone {
 		firstAttempt := len(p.pendingFirstPacket) == 0
-		if p.priority == PathNone {
-			p.pendingFirstPacket = bytes.Clone(packet.Bytes())
-		}
+		p.pendingFirstPacket = bytes.Clone(packet.Bytes())
 		p.access.Unlock()
 		packet.Release()
 		if firstAttempt {
@@ -218,6 +201,7 @@ func (p *Peer) SendInitiation(packet *buf.Buffer) error {
 		}
 		return nil
 	}
+	p.access.Unlock()
 
 	return p.Send([]*buf.Buffer{packet})
 }
@@ -229,7 +213,7 @@ func (p *Peer) Send(packets []*buf.Buffer) error {
 	p.access.Lock()
 	opened := p.opened
 	priority := p.priority
-	iceRemote := p.iceRemote
+	iceEndpoint := p.iceEndpoint
 	relayConn := p.relayConn
 	p.access.Unlock()
 
@@ -248,10 +232,8 @@ func (p *Peer) Send(packets []*buf.Buffer) error {
 	}
 
 	switch priority {
-	case PathICEP2P:
-		if iceRemote.IsValid() {
-			return p.transport.mux.Send(iceRemote, packets)
-		}
+	case PathICEP2P, PathICETURN:
+		return p.transport.mux.Send(iceEndpoint, packets)
 	case PathRelay:
 		if relayConn != nil {
 			return relayConn.WritePackets(packets)
@@ -268,7 +250,7 @@ func (p *Peer) Authenticated(remote wireguard.Source) {
 		iceSession := p.iceSession
 		p.access.Unlock()
 		if iceSession != nil {
-			iceSession.NotifyTraffic(s.addr)
+			iceSession.NotifyTraffic(s.endpoint)
 		}
 	}
 	if p.transport.options.OnAuthenticated != nil {
@@ -314,7 +296,7 @@ func (p *Peer) open(parentCtx context.Context, firstPacket []byte) bool {
 		p.pathlessSince = p.openedAt
 		p.unreachable = false
 		p.iceConnected = false
-		p.iceRemote = netip.AddrPort{}
+		p.iceEndpoint = ice.Endpoint{}
 		p.icePair = ice.CandidatePair{}
 		p.relayConnected = false
 		p.relayConn = nil
@@ -330,20 +312,22 @@ func (p *Peer) open(parentCtx context.Context, firstPacket []byte) bool {
 		p.relayOfferCh = make(chan signal.OfferAnswer, 1)
 
 		p.iceSession = ice.NewPeerSession(ice.PeerSessionConfig{
-			Mux:             p.transport.mux,
-			LocalKey:        p.transport.publicKey,
-			RemoteKey:       p.key,
-			STUNServers:     p.transport.stunServers,
-			Lookup:          p.transport.env.Lookup,
-			InterfaceFinder: p.transport.env.InterfaceFinder,
-			OverlayPrefixes: p.transport.overlayPrefixes,
-			DisableIPv6:     cfg.DisableIPv6,
-			PortMapping:     p.transport.portmap.Mapping,
-			OnCandidate:     p.onLocalCandidate,
-			OnSelectedPair:  p.onICESelectedPair,
-			OnDisconnected:  p.onICEDisconnected,
-			OnLatency:       p.onICELatency,
-			Logger:          p.transport.env.Logger,
+			Mux:              p.transport.mux,
+			LocalKey:         p.transport.publicKey,
+			RemoteKey:        p.key,
+			STUNServers:      p.transport.stunServers,
+			TURNServers:      p.transport.turnServers,
+			AllowTURN:        p.allowTURN,
+			Lookup:           p.transport.env.Peer.Lookup,
+			OverlayPrefixes:  p.transport.overlayPrefixes,
+			DisableIPv6:      cfg.DisableIPv6,
+			PortMapping:      p.transport.portmap.Mapping,
+			OnCandidate:      p.onLocalCandidate,
+			OnSelectedPair:   p.onICESelectedPair,
+			OnDisconnected:   p.onICEDisconnected,
+			OnRecoveryFailed: p.signalGuardReset,
+			OnLatency:        p.onICELatency,
+			Logger:           p.transport.env.Logger,
 		})
 
 		h := newHandshaker(p)
@@ -381,7 +365,7 @@ func (p *Peer) close(signalIdle bool) {
 	p.iceSession = nil
 	p.priority = PathNone
 	p.iceConnected = false
-	p.iceRemote = netip.AddrPort{}
+	p.iceEndpoint = ice.Endpoint{}
 	p.icePair = ice.CandidatePair{}
 	p.relayConnected = false
 	p.relayConn = nil
@@ -454,6 +438,16 @@ func (p *Peer) onRemoteCandidate(cand ice.Candidate) {
 	}
 	p.access.Unlock()
 	_ = session.OnRemoteCandidate(cand)
+}
+
+// allowTURN keeps TURN a last resort where native relay is deployed. An offer without a relay address
+// is no evidence to the contrary, because peers send offers before they are connected to their relay.
+func (p *Peer) allowTURN(elapsed time.Duration) bool {
+	mgr := p.transport.currentRelay()
+	if mgr == nil || !mgr.HasRelayAddress() {
+		return true
+	}
+	return elapsed >= turnFallbackDelay && !p.isConnected()
 }
 
 func (p *Peer) onLocalCandidate(cand ice.Candidate) {
@@ -535,6 +529,9 @@ func (p *Peer) handleRelayOffer(ctx context.Context, oa signal.OfferAnswer) {
 		p.access.Unlock()
 		return
 	}
+	p.access.Lock()
+	p.relaySupportedPeer = true
+	p.access.Unlock()
 	isController := ice.IsController(p.transport.publicKey, p.key)
 	targetServer := oa.RelayServer
 	if isController {
@@ -546,7 +543,6 @@ func (p *Peer) handleRelayOffer(ctx context.Context, oa signal.OfferAnswer) {
 	}
 
 	p.access.Lock()
-	p.relaySupportedPeer = true
 	existing := p.relayConn
 	existingServer := p.relayServer
 	p.access.Unlock()
@@ -583,6 +579,9 @@ func (p *Peer) onRelayReady(ctx context.Context, conn *relay.PeerConn) {
 
 	var replay []byte
 	switchedToRelay := p.priority < PathRelay
+	if p.priority == PathICETURN {
+		p.iceSession.Stop()
+	}
 	if switchedToRelay {
 		p.priority = PathRelay
 		p.unreachable = false
@@ -611,7 +610,7 @@ func (p *Peer) onRelayReady(ctx context.Context, conn *relay.PeerConn) {
 
 	if switchedToRelay {
 		p.transport.env.Logger.Debug("peer ", p.key, " connected via relay ", relayServer)
-		p.transport.emitPeerState(p.key, routes.ConnConnected, true)
+		p.transport.emitPeerState(p.key, routes.ConnConnected)
 	} else if relayChanged {
 		p.transport.notifyPathStatus()
 	}
@@ -648,7 +647,7 @@ func (p *Peer) onRelayDisconnected(conn *relay.PeerConn) {
 	p.relayServer = ""
 	if p.priority == PathRelay {
 		if p.iceConnected {
-			p.priority = PathICEP2P
+			p.priority = icePriority(p.icePair)
 		} else {
 			p.priority = PathNone
 			p.pathlessSince = time.Now()
@@ -662,25 +661,38 @@ func (p *Peer) onRelayDisconnected(conn *relay.PeerConn) {
 		return
 	}
 	p.signalGuardReset()
-	switch priority {
-	case PathICEP2P:
-		p.transport.emitPeerState(p.key, routes.ConnConnected, false)
-	default:
-		p.transport.emitPeerState(p.key, routes.ConnConnecting, false)
+	if priority != PathNone {
+		p.transport.emitPeerState(p.key, routes.ConnConnected)
+	} else {
+		p.transport.emitPeerState(p.key, routes.ConnConnecting)
 	}
 }
 
+func icePriority(pair ice.CandidatePair) PathPriority {
+	if pair.IsRelayed() {
+		return PathICETURN
+	}
+	return PathICEP2P
+}
+
 func (p *Peer) onICESelectedPair(pair ice.CandidatePair) {
+	endpoint := pair.Endpoint()
+	priority := icePriority(pair)
 	p.access.Lock()
 	if !p.opened {
 		p.access.Unlock()
 		return
 	}
-	wasICE := p.priority == PathICEP2P && p.iceRemote == pair.Remote.Address
+	if priority < PathRelay && p.relayConnected {
+		p.iceSession.Stop()
+		p.access.Unlock()
+		return
+	}
+	wasICE := p.priority == priority && p.iceEndpoint == endpoint
 	p.iceConnected = true
 	p.icePair = pair
-	p.iceRemote = pair.Remote.Address
-	p.priority = PathICEP2P
+	p.iceEndpoint = endpoint
+	p.priority = priority
 	p.unreachable = false
 	replay := p.pendingFirstPacket
 	p.pendingFirstPacket = nil
@@ -688,7 +700,7 @@ func (p *Peer) onICESelectedPair(pair ice.CandidatePair) {
 
 	if len(replay) > 0 {
 		pkt := newReplayBuffer(replay)
-		if err := p.transport.mux.Send(pair.Remote.Address, []*buf.Buffer{pkt}); err != nil {
+		if err := p.transport.mux.Send(endpoint, []*buf.Buffer{pkt}); err != nil {
 			p.access.Lock()
 			if len(p.pendingFirstPacket) == 0 {
 				p.pendingFirstPacket = replay
@@ -698,8 +710,12 @@ func (p *Peer) onICESelectedPair(pair ice.CandidatePair) {
 	}
 
 	if !wasICE {
-		p.transport.env.Logger.Debug("peer ", p.key, " direct P2P at ", pair.Remote.Address, " (", pair.Local.Type, "->", pair.Remote.Type, ")")
-		p.transport.emitPeerState(p.key, routes.ConnConnected, false)
+		if priority == PathICETURN {
+			p.transport.env.Logger.Debug("peer ", p.key, " connected via ", p.pathInfo().RelayServer, " (", pair.Local.Type, "->", pair.Remote.Type, ")")
+		} else {
+			p.transport.env.Logger.Debug("peer ", p.key, " direct P2P at ", pair.Remote.Address, " (", pair.Local.Type, "->", pair.Remote.Type, ")")
+		}
+		p.transport.emitPeerState(p.key, routes.ConnConnected)
 	}
 }
 
@@ -710,7 +726,7 @@ func (p *Peer) onICEDisconnected(_ bool) {
 		return
 	}
 	p.iceConnected = false
-	p.iceRemote = netip.AddrPort{}
+	p.iceEndpoint = ice.Endpoint{}
 	p.icePair = ice.CandidatePair{}
 	if p.relayConnected && p.relayConn != nil {
 		p.priority = PathRelay
@@ -726,9 +742,9 @@ func (p *Peer) onICEDisconnected(_ bool) {
 	p.signalGuardReset()
 	if priority == PathRelay {
 		p.transport.env.Logger.Debug("peer ", p.key, " ICE disconnected, fell back to relay")
-		p.transport.emitPeerState(p.key, routes.ConnConnected, true)
+		p.transport.emitPeerState(p.key, routes.ConnConnected)
 	} else {
-		p.transport.emitPeerState(p.key, routes.ConnConnecting, false)
+		p.transport.emitPeerState(p.key, routes.ConnConnecting)
 	}
 }
 
@@ -738,17 +754,9 @@ func (p *Peer) onICELatency(sample ice.LatencySample) {
 	p.latencyNoise = sample.Noise
 	priority := p.priority
 	p.access.Unlock()
-	if priority == PathICEP2P {
-		p.transport.emitPeerState(p.key, routes.ConnConnected, false)
+	if priority == PathICEP2P || priority == PathICETURN {
+		p.transport.emitPeerState(p.key, routes.ConnConnected)
 	}
-}
-
-func (p *Peer) clearPendingFirstPacket() bool {
-	p.access.Lock()
-	defer p.access.Unlock()
-	had := len(p.pendingFirstPacket) > 0
-	p.pendingFirstPacket = nil
-	return had
 }
 
 func (p *Peer) recoverPQOverSignal() {
@@ -854,8 +862,12 @@ func (p *Peer) reconnectGuard(ctx context.Context) {
 	partialAttempts := 0
 	hourlyMode := false
 
+	var offerUnsent bool
+	sendOffer := func() {
+		offerUnsent = !p.sendOffer(ctx)
+	}
 	if p.evalGuardStatus() == guardDisconnected {
-		p.sendOfferLockedSafe(ctx)
+		sendOffer()
 	}
 
 	timer := time.NewTimer(jitteredDelay(delay))
@@ -894,8 +906,8 @@ func (p *Peer) reconnectGuard(ctx context.Context) {
 		case <-p.guardReset:
 			reset()
 			checkReachable()
-			if p.takeRelayAdvertiseDue() {
-				p.sendOfferLockedSafe(ctx)
+			if p.takeRelayAdvertiseDue() || offerUnsent {
+				sendOffer()
 			}
 		case <-unreachableTimer.C:
 			checkReachable()
@@ -909,18 +921,18 @@ func (p *Peer) reconnectGuard(ctx context.Context) {
 				delay = min(delay*2, maxInterval)
 				timer.Reset(jitteredDelay(delay))
 			case guardDisconnected:
-				p.sendOfferLockedSafe(ctx)
+				sendOffer()
 				delay = min(delay*2, maxInterval)
 				timer.Reset(jitteredDelay(delay))
 			case guardPartiallyConnected:
 				if hourlyMode {
-					p.sendOfferLockedSafe(ctx)
+					sendOffer()
 					timer.Reset(guardHourlyInterval)
 					continue
 				}
 				if partialAttempts < guardPartialRetries {
 					partialAttempts++
-					p.sendOfferLockedSafe(ctx)
+					sendOffer()
 					delay = min(delay*2, maxInterval)
 					timer.Reset(jitteredDelay(delay))
 				} else {
@@ -932,16 +944,18 @@ func (p *Peer) reconnectGuard(ctx context.Context) {
 	}
 }
 
-func (p *Peer) sendOfferLockedSafe(ctx context.Context) {
+func (p *Peer) sendOffer(ctx context.Context) bool {
 	p.access.Lock()
 	h := p.handshaker
 	p.access.Unlock()
 	if h == nil {
-		return
+		return false
 	}
-	if err := h.sendOffer(ctx); err != nil && ctx.Err() == nil && !errors.Is(err, signal.ErrNotConnected) {
+	err := h.sendOffer(ctx)
+	if err != nil && ctx.Err() == nil && !errors.Is(err, signal.ErrNotConnected) {
 		p.transport.env.Logger.Trace("send offer to ", p.key, ": ", err)
 	}
+	return err == nil
 }
 
 func jitteredDelay(base time.Duration) time.Duration {
@@ -953,8 +967,8 @@ func jitteredDelay(base time.Duration) time.Duration {
 }
 
 func newReplayBuffer(raw []byte) *buf.Buffer {
-	pkt := buf.NewSize(relay.PacketHeadroom + len(raw))
-	pkt.Resize(relay.PacketHeadroom, 0)
+	pkt := buf.NewSize(packetFrontHeadroom + len(raw) + turn.PacketRearHeadroom)
+	pkt.Resize(packetFrontHeadroom, 0)
 	_, _ = pkt.Write(raw)
 	return pkt
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/sagernet/sing-netbird/internal/portmap"
+	"github.com/sagernet/sing-netbird/internal/turn"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -80,6 +81,8 @@ type Candidate struct {
 	Type        CandidateType
 	RelatedAddr netip.AddrPort
 	Extensions  []CandidateExtension
+	// Relay owns the address of a local relay candidate.
+	Relay *turn.Client
 }
 
 func NewCandidateID() string {

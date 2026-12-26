@@ -134,7 +134,7 @@ func (t *Transport) checkInactivePeers(now time.Time) {
 		if !opened {
 			continue
 		}
-		lastAct := p.LastDataActivity()
+		lastAct := t.options.LastActivity(peerKey)
 		if lastAct.Before(openedAt) {
 			if !p.isConnected() && now.Sub(openedAt) >= defaultIdleConnectExpiry {
 				candidates[peerKey] = p
@@ -155,7 +155,7 @@ func (t *Transport) checkInactivePeers(now time.Time) {
 			continue
 		}
 		p.close(true)
-		t.emitPeerState(peerKey, routes.ConnIdle, false)
+		t.emitPeerState(peerKey, routes.ConnIdle)
 	}
 }
 

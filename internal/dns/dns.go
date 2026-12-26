@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -26,15 +28,15 @@ const (
 )
 
 type DynamicRouteTarget struct {
+	RouteID  string
 	Pattern  string
 	Wildcard bool
 	PeerIP   netip.Addr
 }
 
 type Options struct {
-	DisableDNS    bool
-	ForwarderPort uint16
 	SelfDNSIP     netip.Addr
+	DisableIPv6   bool
 	DynamicRoutes []DynamicRouteTarget
 	Previous      *DNS
 	Dialer        func(address netip.Addr) N.Dialer
@@ -89,6 +91,7 @@ type recordSet struct {
 }
 
 type dynamicRouteEntry struct {
+	routeID   string
 	pattern   string
 	wildcard  bool
 	resolvers []*Resolver
@@ -96,6 +99,13 @@ type dynamicRouteEntry struct {
 
 func (e dynamicRouteEntry) match(qname string) bool {
 	return qname == e.pattern || e.wildcard && strings.HasSuffix(qname, "."+e.pattern)
+}
+
+func (e dynamicRouteEntry) equal(other dynamicRouteEntry) bool {
+	return e.pattern == other.pattern && e.wildcard == other.wildcard && e.routeID == other.routeID &&
+		slices.EqualFunc(e.resolvers, other.resolvers, func(a, b *Resolver) bool {
+			return a.addrPort == b.addrPort && a.routeKey == b.routeKey
+		})
 }
 
 type DNS struct {
@@ -107,6 +117,9 @@ type DNS struct {
 
 	resolvers     map[netip.AddrPort]*Resolver
 	dynamicRoutes []dynamicRouteEntry
+	generation    uint64
+	disableIPv6   bool
+	environment   []string
 	zones         map[string]bool
 	records       map[dns.Question]*recordSet
 	domains       map[string]struct{}
@@ -123,19 +136,21 @@ func New(network *control.NetworkMap, options Options) *DNS {
 		domains:       make(map[string]struct{}),
 		peerConnected: options.PeerConnected,
 		warmPeer:      options.WarmPeer,
+		disableIPv6:   options.DisableIPv6,
 	}
-	if network != nil && network.Self != nil && network.Self.FQDN != "" {
+	if network.Self != nil && network.Self.FQDN != "" {
 		_, suffix, _ := strings.Cut(strings.TrimSuffix(network.Self.FQDN, "."), ".")
 		d.Suffix = strings.ToLower(suffix)
 	}
-	if options.DisableDNS || network == nil || network.DNS == nil || !network.DNS.ServiceEnable {
+	if network.DNS == nil || !network.DNS.ServiceEnable {
+		d.environment = []string{d.Suffix}
 		return d
 	}
 	config := network.DNS
 	d.Enabled = true
 
 	selfDNSIP := options.SelfDNSIP.Unmap()
-	forwarderPort := cmp.Or(options.ForwarderPort, config.ForwarderPort, control.ForwarderClientPort)
+	forwarderPort := cmp.Or(config.ForwarderPort, control.ForwarderClientPort)
 
 	getResolver := func(addrPort netip.AddrPort) *Resolver {
 		addr := addrPort.Addr().Unmap()
@@ -186,7 +201,7 @@ func New(network *control.NetworkMap, options Options) *DNS {
 		if pattern == "" || pattern == "." {
 			continue
 		}
-		entry := dynamicRouteEntry{pattern: pattern, wildcard: target.Wildcard}
+		entry := dynamicRouteEntry{routeID: target.RouteID, pattern: pattern, wildcard: target.Wildcard}
 		if resolver := getResolver(netip.AddrPortFrom(target.PeerIP, forwarderPort)); resolver != nil {
 			entry.resolvers = []*Resolver{resolver}
 		}
@@ -332,7 +347,41 @@ func New(network *control.NetworkMap, options Options) *DNS {
 	if options.Previous != nil && d.equal(options.Previous) {
 		return options.Previous
 	}
+	if len(d.dynamicRoutes) > 0 {
+		if options.Previous != nil && d.equalDynamicRoutes(options.Previous) {
+			d.generation = options.Previous.generation
+		} else {
+			d.generation = rand.Uint64()
+		}
+	}
+	describe := func(resolvers []*Resolver) {
+		for _, resolver := range resolvers {
+			d.environment = append(d.environment, resolver.String(), resolver.routeKey)
+		}
+	}
+	d.environment = append([]string{d.Suffix, strconv.FormatUint(d.generation, 16)}, d.SearchDomains...)
+	describe(d.DefaultResolvers)
+	for _, domain := range slices.Sorted(maps.Keys(d.Routes)) {
+		d.environment = append(d.environment, domain)
+		describe(d.Routes[domain])
+	}
 	return d
+}
+
+func (d *DNS) Environment() []string {
+	if d == nil {
+		return nil
+	}
+	return d.environment
+}
+
+func SameDynamicRoute(d, other *DNS, question dns.Question) bool {
+	if d == nil || other == nil || question.Qtype == dns.TypeAAAA && d.disableIPv6 != other.disableIPv6 {
+		return false
+	}
+	qname := strings.ToLower(dns.Fqdn(question.Name))
+	current, previous := d.matchDynamicRoute(qname), other.matchDynamicRoute(qname)
+	return current != nil && previous != nil && current.equal(*previous)
 }
 
 func (d *DNS) Resolvers() []*Resolver {
@@ -356,8 +405,7 @@ func (d *DNS) IsDynamicDomain(name string) bool {
 	if d == nil || !d.Enabled {
 		return false
 	}
-	_, found := d.matchDynamicRoute(strings.ToLower(dns.Fqdn(name)))
-	return found
+	return d.matchDynamicRoute(strings.ToLower(dns.Fqdn(name))) != nil
 }
 
 func (d *DNS) Preferred(name string, search bool) bool {
@@ -377,7 +425,7 @@ func (d *DNS) Preferred(name string, search bool) bool {
 
 func (d *DNS) matchPreferred(name string, includeAuthoritativeNX bool) bool {
 	qname := strings.ToLower(dns.Fqdn(name))
-	if _, found := d.matchDynamicRoute(qname); found {
+	if d.matchDynamicRoute(qname) != nil {
 		return true
 	}
 	if d.hasAnyLocalRecord(qname) {
@@ -395,10 +443,6 @@ func (d *DNS) Exchange(message *dns.Msg, useDefault bool) (response *dns.Msg, re
 	if len(message.Question) != 1 {
 		return responseStatus(message, dns.RcodeFormatError, true), nil, ""
 	}
-	if d == nil || !d.Enabled {
-		return responseStatus(message, dns.RcodeNameError, false), nil, ""
-	}
-
 	question := message.Question[0]
 	qname := strings.ToLower(dns.Fqdn(question.Name))
 	qclass := question.Qclass
@@ -411,11 +455,14 @@ func (d *DNS) Exchange(message *dns.Msg, useDefault bool) (response *dns.Msg, re
 		Qclass: qclass,
 	}
 
-	if resolvers, found := d.matchDynamicRoute(qname); found {
-		if len(resolvers) == 0 {
+	if route := d.matchDynamicRoute(qname); route != nil {
+		if d.disableIPv6 && question.Qtype == dns.TypeAAAA {
+			return responseStatus(message, dns.RcodeSuccess, false), nil, ""
+		}
+		if len(route.resolvers) == 0 {
 			return responseStatus(message, dns.RcodeServerFailure, false), nil, ""
 		}
-		return nil, resolvers, ""
+		return nil, route.resolvers, ""
 	}
 
 	if resp, target := d.exchangeLocal(message, question, lookupQ); resp != nil {
@@ -611,13 +658,13 @@ func (d *DNS) findZone(qname string) (nonAuthoritative, found bool) {
 	}
 }
 
-func (d *DNS) matchDynamicRoute(qname string) (resolvers []*Resolver, found bool) {
-	for _, entry := range d.dynamicRoutes {
-		if entry.match(qname) {
-			return entry.resolvers, true
+func (d *DNS) matchDynamicRoute(name string) *dynamicRouteEntry {
+	for i := range d.dynamicRoutes {
+		if d.dynamicRoutes[i].match(name) {
+			return &d.dynamicRoutes[i]
 		}
 	}
-	return nil, false
+	return nil
 }
 
 func (d *DNS) matchRouteResolvers(qname string) []*Resolver {
@@ -643,15 +690,9 @@ func (d *DNS) equal(other *DNS) bool {
 		!slices.Equal(d.DefaultResolvers, other.DefaultResolvers) ||
 		!maps.EqualFunc(d.Routes, other.Routes, slices.Equal) ||
 		!maps.Equal(d.zones, other.zones) ||
-		len(d.dynamicRoutes) != len(other.dynamicRoutes) ||
+		!d.equalDynamicRoutes(other) ||
 		len(d.records) != len(other.records) {
 		return false
-	}
-	for i := range d.dynamicRoutes {
-		a, b := d.dynamicRoutes[i], other.dynamicRoutes[i]
-		if a.pattern != b.pattern || a.wildcard != b.wildcard || !slices.Equal(a.resolvers, b.resolvers) {
-			return false
-		}
 	}
 	for q, rs := range d.records {
 		otherRS, ok := other.records[q]
@@ -665,6 +706,10 @@ func (d *DNS) equal(other *DNS) bool {
 		}
 	}
 	return true
+}
+
+func (d *DNS) equalDynamicRoutes(other *DNS) bool {
+	return d.disableIPv6 == other.disableIPv6 && slices.EqualFunc(d.dynamicRoutes, other.dynamicRoutes, dynamicRouteEntry.equal)
 }
 
 func responseStatus(message *dns.Msg, rcode int, authoritative bool) *dns.Msg {

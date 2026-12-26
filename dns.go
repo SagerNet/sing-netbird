@@ -14,7 +14,10 @@ import (
 	"github.com/miekg/dns"
 )
 
-const externalTargetTTL = 60
+const (
+	externalTargetTTL = 60
+	forwardedTTL      = 60
+)
 
 func (c *Client) PreferredDomain(domain string, search bool) bool {
 	return c.Snapshot().PreferredDomain(domain, search)
@@ -25,6 +28,11 @@ func (c *Client) PreferredAddress(address netip.Addr) bool {
 }
 
 func (c *Client) ExchangeDNS(ctx context.Context, message *dns.Msg, useDefault bool) (*dns.Msg, error) {
+	ctx, cancel, err := c.ActiveContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
 	snapshot := c.Snapshot()
 	if snapshot.DNS == nil {
 		return nil, ErrNotReady
@@ -49,9 +57,17 @@ func (c *Client) exchangeDNS(ctx context.Context, snapshot *Snapshot, message *d
 	if err != nil {
 		return nil, err
 	}
-	if len(message.Question) == 1 && snapshot.DNS.IsDynamicDomain(message.Question[0].Name) {
+	if question := message.Question[0]; snapshot.DNS.IsDynamicDomain(question.Name) {
 		if prefixes := nbdns.ExtractAnswerPrefixes(response); len(prefixes) > 0 {
-			_ = c.applyDynamicDomainPrefixes(ctx, message.Question[0].Name, prefixes)
+			err = c.change(ctx, func(n *node) error {
+				if !nbdns.SameDynamicRoute(n.view.DNS, snapshot.DNS, question) {
+					return E.New("routing peer changed")
+				}
+				return n.routeDomains(map[string][]netip.Prefix{question.Name: prefixes})
+			})
+			if err != nil {
+				return nil, E.Cause(err, "route ", question.Name)
+			}
 		}
 	}
 	return response, nil
@@ -74,7 +90,7 @@ func (c *Client) resolveCNAMETarget(ctx context.Context, snapshot *Snapshot, mes
 	if question.Qtype != dns.TypeA && question.Qtype != dns.TypeAAAA {
 		return response, nil
 	}
-	addresses, err := c.runtime.Lookup(ctx, strings.TrimSuffix(target, "."))
+	addresses, err := c.runtime.Host.Lookup(ctx, strings.TrimSuffix(target, "."))
 	if err != nil {
 		return nil, E.Cause(err, "resolve CNAME target ", target)
 	}
@@ -95,36 +111,62 @@ func (c *Client) exchangeForwardedDNS(ctx context.Context, message *dns.Msg) (*d
 	if len(message.Question) != 1 || !c.Snapshot().forwardsDomain(message.Question[0].Name) {
 		return new(dns.Msg).SetRcode(message, dns.RcodeRefused), nil
 	}
+	name := message.Question[0].Name
+	switch message.Question[0].Qtype {
+	case dns.TypeA, dns.TypeAAAA, dns.TypeMX, dns.TypeTXT, dns.TypeNS, dns.TypeSRV, dns.TypeCNAME, dns.TypePTR:
+	default:
+		// NetBird forwarders answer other types without data and with EDE 21, so that routed names are never resolved elsewhere.
+		response := new(dns.Msg).SetReply(message)
+		if edns0 := message.IsEdns0(); edns0 != nil {
+			response.SetEdns0(edns0.UDPSize(), edns0.Do())
+			response.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_EDE{InfoCode: dns.ExtendedErrorCodeNotSupported}}
+		}
+		return response, nil
+	}
 	response, err := c.runtime.ExchangeDNS(ctx, message)
 	if err != nil {
 		return nil, err
 	}
+	for _, record := range response.Answer {
+		record.Header().Ttl = min(record.Header().Ttl, forwardedTTL)
+	}
 	if prefixes := nbdns.ExtractAnswerPrefixes(response); len(prefixes) > 0 {
 		err = c.change(ctx, func(n *node) error {
-			n.view.policy.AddDomainPrefixes(message.Question[0].Name, prefixes)
+			if !n.view.forwardsDomain(name) {
+				return E.New("no longer served")
+			}
+			if n.routes.AddServedPrefixes(name, prefixes) {
+				n.view.policy.SetDomainPrefixes(n.routes.ServedPrefixes())
+			}
 			return nil
 		})
 		if err != nil {
-			return nil, E.Cause(err, "allow resolved addresses")
+			return nil, E.Cause(err, "allow addresses of ", name)
 		}
 	}
 	return response, nil
 }
 
-func (c *Client) ServeDNS(conn net.Conn) {
-	if c.dnsServer == nil {
+func (c *Client) ServeDNS(ctx context.Context, conn net.Conn) {
+	ctx, cancel, err := c.ActiveContext(ctx)
+	if err != nil {
 		_ = conn.Close()
 		return
 	}
-	c.dnsServer.ServeStream(conn)
+	defer cancel()
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
+	c.dnsServer.ServeStream(ctx, conn)
 }
 
-func (c *Client) ServeDNSPacket(conn N.PacketConn) {
-	if c.dnsServer == nil {
+func (c *Client) ServeDNSPacket(ctx context.Context, conn N.PacketConn) {
+	ctx, cancel, err := c.ActiveContext(ctx)
+	if err != nil {
 		_ = conn.Close()
 		return
 	}
-	c.dnsServer.ServePacket(conn)
+	defer cancel()
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
+	c.dnsServer.ServePacket(ctx, conn)
 }
 
 func (c *Client) dnsDialerFor(address netip.Addr) N.Dialer {
@@ -138,22 +180,6 @@ func (c *Client) dnsDialerFor(address netip.Addr) N.Dialer {
 			return c.runtime.PeerDialer
 		}
 	}
-	if c.runtime.DirectDialer != nil {
-		c.runtime.Logger.Trace("dial DNS resolver ", address, " directly")
-		return c.runtime.DirectDialer
-	}
-	return N.SystemDialer
-}
-
-func (c *Client) applyDynamicDomainPrefixes(ctx context.Context, domain string, prefixes []netip.Prefix) error {
-	return c.change(ctx, func(n *node) error {
-		if !n.routes.UpdateDomainPrefixes(domain, prefixes) || n.view.Network == nil {
-			return nil
-		}
-		if err := n.apply(n.view.Network, n.selection, n.state == StateRunning); err != nil {
-			return E.Cause(err, "apply dynamic domain prefixes")
-		}
-		n.notify()
-		return nil
-	})
+	c.runtime.Logger.Trace("dial DNS resolver ", address, " directly")
+	return c.runtime.Host.Dialer
 }

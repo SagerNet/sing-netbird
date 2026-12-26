@@ -689,6 +689,7 @@ func TestClientServerIPPreservesSNIAndHostAndFallsBackToFQDN(t *testing.T) {
 		c, err := relay.NewClient(relay.ClientOptions{
 			Dialer:      &networkRejectDialer{network: rejected},
 			TLSConfig:   tlsClient,
+			Direct:      true,
 			PeerKey:     key.NewPrivate().Public(),
 			AuthKey:     authPriv,
 			Credentials: store,
@@ -934,6 +935,7 @@ func TestManagerControllerResponderForeignRelayAndCleanup(t *testing.T) {
 	mgrBob, err := relay.NewManager(relay.ManagerOptions{
 		Dialer:     &redirectDialer{target: homeB.listenAddr},
 		TLSConfig:  bobTLSClient,
+		Direct:     true,
 		PeerKey:    bobKey,
 		ServerURLs: []string{homeB.url},
 	})

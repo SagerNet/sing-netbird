@@ -2,9 +2,6 @@ package engine
 
 import (
 	"bytes"
-	"crypto/subtle"
-	"hash"
-	"io"
 	"math"
 	"net/netip"
 	"sync"
@@ -15,13 +12,9 @@ import (
 	"github.com/sagernet/sing-netbird/key"
 	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	wireguard "github.com/sagernet/sing-wireguard"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
-
-	"golang.org/x/crypto/blake2s"
-	"golang.org/x/crypto/chacha20poly1305"
-	"golang.org/x/crypto/curve25519"
-	"golang.org/x/crypto/hkdf"
 )
 
 const (
@@ -33,46 +26,16 @@ const (
 	pqInboundQueue  = 64
 )
 
-var (
-	wgNoiseChain = blake2s.Sum256([]byte("Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"))
-	wgNoiseHash  = func() [32]byte {
-		h, _ := blake2s.New256(nil)
-		h.Write(wgNoiseChain[:])
-		h.Write([]byte("WireGuard v1 zx2c4 Jason@zx2c4.com"))
-		var out [32]byte
-		h.Sum(out[:0])
-		return out
-	}()
-)
-
 type pqCallbackHandler struct {
 	session *Session
 }
 
-func (h pqCallbackHandler) OnNewPSKReady(remote key.Public, _ uint64, psk pqkem.PSK, rotation bool) error {
-	s := h.session
-	entry := s.device.Peer(remote)
-	active := entry != nil && entry.Active()
-
-	// sing-wireguard drops current session keys when PreSharedKey changes; hold
-	// data-path rotation PSKs on an active tunnel until the next WireGuard handshake.
-	if rotation && active {
-		s.pskAccess.Lock()
-		if _, exists := s.pendingPSKs[remote]; !exists {
-			s.pendingPSKCount.Add(1)
-		}
-		s.pendingPSKs[remote] = psk
-		s.pskAccess.Unlock()
-		return nil
-	}
-
-	return s.applyPeerPSK(remote, psk, false, true)
+func (h pqCallbackHandler) OnNewPSKReady(remote key.Public, psk pqkem.PSK) error {
+	return h.session.applyPeerPSK(remote, psk, true)
 }
 
 func (h pqCallbackHandler) OnPSKDowngraded(remote key.Public, fallback pqkem.PSK) error {
-	s := h.session
-	s.forgetPQState(remote)
-	return s.applyPeerPSK(remote, fallback, false, false)
+	return h.session.applyPeerPSK(remote, fallback, false)
 }
 
 func (h pqCallbackHandler) OnRekeyFailed(remote key.Public) error {
@@ -80,279 +43,56 @@ func (h pqCallbackHandler) OnRekeyFailed(remote key.Public) error {
 	return nil
 }
 
-func (s *Session) currentPSKLocked(remote key.Public) [32]byte {
-	if s.pq != nil {
-		s.pskAccess.Lock()
-		_, hasPending := s.pendingPSKs[remote]
-		s.pskAccess.Unlock()
-		if hasPending {
-			for i := range s.lastPeers {
-				if s.lastPeers[i].PublicKey == remote {
-					return s.lastPeers[i].PreSharedKey
-				}
-			}
+func (s *Session) configurePeerPSK(peer *wireguard.PeerOptions, psk pqkem.PSK, derived bool) {
+	peer.PreSharedKey = psk
+	peer.RequireCurrentPreSharedKey = !derived
+	if !derived {
+		peer.OnSession = nil
+		return
+	}
+	remote := key.Public(peer.PublicKey)
+	peer.OnSession = func() *buf.Buffer {
+		if entry := s.device.Peer(remote); entry != nil {
+			entry.State().pqVerified.Store(true)
+			go s.onPeerSession(remote)
 		}
-		psk, derived := s.pq.EffectivePSK(remote)
-		if derived {
-			s.recordPQProgrammed(remote)
-		}
-		return [32]byte(psk)
-	}
-	var out [32]byte
-	if len(s.preSharedKey) == len(out) {
-		copy(out[:], s.preSharedKey)
-	}
-	return out
-}
-
-func (s *Session) recordPQProgrammed(remote key.Public) {
-	s.pskAccess.Lock()
-	if _, ok := s.pqProgrammedAt[remote]; !ok {
-		s.pqProgrammedAt[remote] = time.Now()
-	}
-	s.pskAccess.Unlock()
-}
-
-func (s *Session) forgetPQState(remote key.Public) {
-	s.pskAccess.Lock()
-	if _, existed := s.pendingPSKs[remote]; existed {
-		delete(s.pendingPSKs, remote)
-		s.pendingPSKCount.Add(-1)
-	}
-	delete(s.pqProgrammedAt, remote)
-	delete(s.pqVerified, remote)
-	s.pskAccess.Unlock()
-}
-
-func (s *Session) applyPeerPSK(remote key.Public, psk pqkem.PSK, restart bool, recordPQ bool) error {
-	if recordPQ {
-		s.pskAccess.Lock()
-		if _, existed := s.pendingPSKs[remote]; existed {
-			delete(s.pendingPSKs, remote)
-			s.pendingPSKCount.Add(-1)
-		}
-		s.pskAccess.Unlock()
-	}
-
-	s.peerAccess.Lock()
-	if s.closed {
-		s.peerAccess.Unlock()
 		return nil
 	}
-	changed := false
-	for i := range s.lastPeers {
-		if s.lastPeers[i].PublicKey == remote {
-			if s.lastPeers[i].PreSharedKey != [32]byte(psk) {
-				s.lastPeers[i].PreSharedKey = [32]byte(psk)
-				changed = true
-			}
-			break
-		}
-	}
-	var err error
-	if changed {
-		err = s.device.SetPeers(s.lastPeers, nil)
-	}
-	s.peerAccess.Unlock()
+}
 
-	if err != nil {
-		return err
+func (s *Session) applyPeerPSK(remote key.Public, psk pqkem.PSK, derived bool) error {
+	s.peerAccess.Lock()
+	defer s.peerAccess.Unlock()
+	if s.closed {
+		return nil
 	}
-	if recordPQ {
-		s.recordPQProgrammed(remote)
-	}
-	if changed && !restart && s.paths != nil && s.paths.ClearPendingInitiation(remote) {
-		restart = true
-	}
-	if restart {
-		if entry := s.device.Peer(remote); entry != nil {
-			entry.Restart()
+	for i := range s.lastPeers {
+		peer := &s.lastPeers[i]
+		if peer.PublicKey != remote {
+			continue
 		}
+		s.configurePeerPSK(peer, psk, derived)
+		if err := s.device.SetPeers(s.lastPeers, nil); err != nil {
+			return err
+		}
+		if !derived {
+			s.device.Peer(remote).State().pqVerified.Store(false)
+		}
+		break
 	}
 	return nil
 }
 
 func (s *Session) RestartPeer(remote key.Public) {
-	s.pskAccess.Lock()
-	psk, hasPending := s.pendingPSKs[remote]
-	if hasPending {
-		delete(s.pendingPSKs, remote)
-		s.pendingPSKCount.Add(-1)
-	}
-	s.pskAccess.Unlock()
-	if hasPending {
-		_ = s.applyPeerPSK(remote, psk, true, true)
-		return
-	}
 	if entry := s.device.Peer(remote); entry != nil {
 		entry.Restart()
 	}
 }
 
-func (s *Session) promotePendingPSK(remote key.Public) {
-	s.pskAccess.Lock()
-	psk, ok := s.pendingPSKs[remote]
-	if !ok {
-		s.pskAccess.Unlock()
-		return
-	}
-	delete(s.pendingPSKs, remote)
-	s.pendingPSKCount.Add(-1)
-	s.pskAccess.Unlock()
-
-	s.peerAccess.Lock()
-	if s.closed {
-		s.peerAccess.Unlock()
-		return
-	}
-	changed := false
-	for i := range s.lastPeers {
-		if s.lastPeers[i].PublicKey == remote {
-			if s.lastPeers[i].PreSharedKey != [32]byte(psk) {
-				s.lastPeers[i].PreSharedKey = [32]byte(psk)
-				changed = true
-			}
-			break
-		}
-	}
-	if changed {
-		_ = s.device.SetPeers(s.lastPeers, nil)
-	}
-	s.peerAccess.Unlock()
-
-	s.recordPQProgrammed(remote)
-}
-
-func (s *Session) hasPendingPSK(remote key.Public) bool {
-	s.pskAccess.Lock()
-	_, ok := s.pendingPSKs[remote]
-	s.pskAccess.Unlock()
-	return ok
-}
-
-func (s *Session) identifyPendingInitiator(packet []byte) (key.Public, bool) {
-	if len(packet) != 148 {
-		return key.Public{}, false
-	}
-
-	mac1KeyHash, _ := blake2s.New256(nil)
-	mac1KeyHash.Write([]byte("mac1----"))
-	mac1KeyHash.Write(s.localPublic[:])
-	var mac1Key [32]byte
-	mac1KeyHash.Sum(mac1Key[:0])
-
-	mac1Hash, err := blake2s.New128(mac1Key[:])
-	if err != nil {
-		return key.Public{}, false
-	}
-	mac1Hash.Write(packet[:116])
-	var expectedMAC1 [16]byte
-	mac1Hash.Sum(expectedMAC1[:0])
-	if subtle.ConstantTimeCompare(expectedMAC1[:], packet[116:132]) != 1 {
-		return key.Public{}, false
-	}
-
-	newBlake2s := func() hash.Hash {
-		h, _ := blake2s.New256(nil)
-		return h
-	}
-	mixHash := func(cur *[32]byte, data []byte) {
-		h := newBlake2s()
-		h.Write(cur[:])
-		h.Write(data)
-		h.Sum(cur[:0])
-	}
-	mixKey := func(chain *[32]byte, input []byte, out *[32]byte) {
-		kdf := hkdf.New(newBlake2s, input, chain[:], nil)
-		_, _ = io.ReadFull(kdf, chain[:])
-		if out != nil {
-			_, _ = io.ReadFull(kdf, out[:])
-		}
-	}
-
-	chain := wgNoiseChain
-	h := wgNoiseHash
-	ephemeral := packet[8:40]
-	mixHash(&h, s.localPublic[:])
-	mixHash(&h, ephemeral)
-	mixKey(&chain, ephemeral, nil)
-
-	dh1, err := curve25519.X25519(s.localPrivate[:], ephemeral)
-	if err != nil {
-		return key.Public{}, false
-	}
-	var aeadKey [32]byte
-	mixKey(&chain, dh1, &aeadKey)
-	clear(dh1)
-
-	aead, err := chacha20poly1305.New(aeadKey[:])
-	if err != nil {
-		return key.Public{}, false
-	}
-	var nonce [chacha20poly1305.NonceSize]byte
-	var remote key.Public
-	if _, err := aead.Open(remote[:0], nonce[:], packet[40:88], h[:]); err != nil {
-		return key.Public{}, false
-	}
-	if !s.hasPendingPSK(remote) {
-		return key.Public{}, false
-	}
-	mixHash(&h, packet[40:88])
-
-	dh2, err := curve25519.X25519(s.localPrivate[:], remote[:])
-	if err != nil {
-		return key.Public{}, false
-	}
-	mixKey(&chain, dh2, &aeadKey)
-	clear(dh2)
-
-	aead, err = chacha20poly1305.New(aeadKey[:])
-	if err != nil {
-		return key.Public{}, false
-	}
-	var ts [12]byte
-	if _, err := aead.Open(ts[:0], nonce[:], packet[88:116], h[:]); err != nil {
-		return key.Public{}, false
-	}
-	return remote, true
-}
-
-func (s *Session) onSendInitiation(remote key.Public) bool {
-	if s.pendingPSKCount.Load() == 0 {
-		return false
-	}
-	s.pskAccess.Lock()
-	psk, ok := s.pendingPSKs[remote]
-	if ok {
-		delete(s.pendingPSKs, remote)
-		s.pendingPSKCount.Add(-1)
-	}
-	s.pskAccess.Unlock()
-	if !ok {
-		return false
-	}
-	go func() {
-		_ = s.applyPeerPSK(remote, psk, true, true)
-	}()
-	return true
-}
-
 func (s *Session) onPeerSession(remote key.Public) {
-	if s.pq == nil {
-		return
-	}
-	now := time.Now()
-	s.pskAccess.Lock()
-	if at, ok := s.pqProgrammedAt[remote]; ok && !now.Before(at) {
-		s.pqVerified[remote] = true
-	}
-	s.pskAccess.Unlock()
-
 	sinceActivity := time.Duration(math.MaxInt64)
-	if entry := s.device.Peer(remote); entry != nil && entry.State().path != nil {
-		if last := entry.State().path.LastDataActivity(); !last.IsZero() {
-			sinceActivity = time.Since(last)
-		}
+	if last := s.lastActivity(remote); !last.IsZero() {
+		sinceActivity = time.Since(last)
 	}
 	s.pq.OnDataPathRekeyed(remote, sinceActivity)
 }
@@ -411,9 +151,6 @@ type pqTunnelTransport struct {
 }
 
 func newPQTunnelTransport(session *Session, mtu uint16) *pqTunnelTransport {
-	if mtu == 0 {
-		mtu = 1280
-	}
 	return &pqTunnelTransport{
 		session: session,
 		port:    pqkem.DefaultPort,
@@ -422,12 +159,9 @@ func newPQTunnelTransport(session *Session, mtu uint16) *pqTunnelTransport {
 	}
 }
 
-func (t *pqTunnelTransport) configure(localIP netip.Addr, mtu uint16) {
+func (t *pqTunnelTransport) configure(localIP netip.Addr) {
 	t.cfgAccess.Lock()
 	t.localIP = localIP.Unmap()
-	if mtu > 0 {
-		t.mtu = mtu
-	}
 	t.cfgAccess.Unlock()
 }
 
@@ -595,33 +329,18 @@ func (t *pqTunnelTransport) isOutboundPQ(raw []byte) bool {
 	return false
 }
 
-func (t *pqTunnelTransport) consumeInbound(_ key.Public, packets []*buf.Buffer) []*buf.Buffer {
-	t.cfgAccess.RLock()
-	localIP := t.localIP
-	active := !t.closed && t.inboundCh != nil
-	t.cfgAccess.RUnlock()
-
-	if !active || !localIP.Is4() {
-		return packets
-	}
-
-	kept := packets[:0]
-	for _, packet := range packets {
-		if t.tryConsumePacket(localIP, packet.Bytes()) {
-			packet.Release()
-			continue
-		}
-		kept = append(kept, packet)
-	}
-	return kept
-}
-
-func (t *pqTunnelTransport) tryConsumePacket(localIP netip.Addr, raw []byte) bool {
-	if len(raw) < header.IPv4MinimumSize || header.IPVersion(raw) != header.IPv4Version {
+func (t *pqTunnelTransport) consumeInbound(raw []byte) bool {
+	if header.IPVersion(raw) != header.IPv4Version {
 		return false
 	}
 	ip := header.IPv4(raw)
-	if !ip.IsValid(len(raw)) || ip.Protocol() != uint8(header.UDPProtocolNumber) || ip.DestinationAddr().Unmap() != localIP {
+	if !ip.IsValid(len(raw)) || ip.Protocol() != uint8(header.UDPProtocolNumber) {
+		return false
+	}
+	t.cfgAccess.RLock()
+	active := !t.closed && t.inboundCh != nil && ip.DestinationAddr() == t.localIP
+	t.cfgAccess.RUnlock()
+	if !active {
 		return false
 	}
 	raw = raw[:ip.TotalLength()]

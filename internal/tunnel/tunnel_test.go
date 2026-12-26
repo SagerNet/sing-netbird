@@ -9,10 +9,10 @@ import (
 	"github.com/sagernet/sing-netbird/internal/policy"
 	"github.com/sagernet/sing-netbird/internal/tunnel"
 	"github.com/sagernet/sing-netbird/key"
-	"github.com/sagernet/sing-tun/gtcpip"
+	tcpip "github.com/sagernet/sing-tun/gtcpip"
 	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
-	"github.com/sagernet/sing-wireguard"
+	wireguard "github.com/sagernet/sing-wireguard"
 	"github.com/sagernet/sing/common/buf"
 )
 
@@ -168,6 +168,11 @@ func buildIPv6Fragment(src, dst netip.Addr, nextHeader uint8, id uint32, more bo
 	return b
 }
 
+func accepts(tun *tunnel.Tunnel, peer *tunnel.Peer, packet *buf.Buffer) bool {
+	defer packet.Release()
+	return tun.Inbound(peer, packet, true, nil) == tunnel.InboundDevice
+}
+
 func TestStatefulConntrackTCPUDPICMP(t *testing.T) {
 	t.Parallel()
 
@@ -194,101 +199,81 @@ func TestStatefulConntrackTCPUDPICMP(t *testing.T) {
 		MTU:    1280,
 	}
 
-	peerKey := key.NewPrivate().Public()
-	otherKey := key.NewPrivate().Public()
-
-	var peer, otherPeer tunnel.Peer
-	peer.Configure(netCfg, peerKey)
-	otherPeer.Configure(netCfg, otherKey)
+	var peer tunnel.Peer
+	peer.Configure(netCfg, key.NewPrivate().Public())
 
 	tun := tunnel.New()
 
 	// Unsolicited inbound TCP SYN is dropped.
 	unsolicited := buildIPv4TCP(netip.AddrPortFrom(peerIP, 55555), netip.AddrPortFrom(localIP, 80), header.TCPFlagSyn, nil, nil)
-	if accepted := tun.Inbound(&peer, []*buf.Buffer{unsolicited}); len(accepted) != 0 {
+	if accepts(tun, &peer, unsolicited) {
 		t.Fatal("expected unsolicited TCP SYN dropped")
 	}
 
 	// Outbound TCP SYN establishes tracked flow.
 	syn := buildIPv4TCP(netip.AddrPortFrom(localIP, 40000), netip.AddrPortFrom(peerIP, 443), header.TCPFlagSyn, nil, nil)
-	if v := tun.Outbound(&peer, syn); v != wireguard.Send {
+	if v := tun.Outbound(&peer, syn, true); v != wireguard.Send {
 		t.Fatalf("expected wireguard.Send, got %v", v)
 	}
 	syn.Release()
 
 	// Illegal SYN+FIN reply must be dropped.
 	badReply := buildIPv4TCP(netip.AddrPortFrom(peerIP, 443), netip.AddrPortFrom(localIP, 40000), header.TCPFlagSyn|header.TCPFlagFin, nil, nil)
-	if accepted := tun.Inbound(&peer, []*buf.Buffer{badReply}); len(accepted) != 0 {
+	if accepts(tun, &peer, badReply) {
 		t.Fatal("expected illegal SYN+FIN dropped")
 	}
 
 	// Valid SYN-ACK from the right peer passes and transitions to Established.
 	synAck := buildIPv4TCP(netip.AddrPortFrom(peerIP, 443), netip.AddrPortFrom(localIP, 40000), header.TCPFlagSyn|header.TCPFlagAck, nil, nil)
-	accepted := tun.Inbound(&peer, []*buf.Buffer{synAck})
-	if len(accepted) != 1 {
+	if !accepts(tun, &peer, synAck) {
 		t.Fatal("expected SYN-ACK allowed by conntrack")
-	}
-	buf.ReleaseMulti(accepted)
-
-	// Return packet from a peer other than the exit node must be dropped.
-	spoofed := buildIPv4TCP(netip.AddrPortFrom(peerIP, 443), netip.AddrPortFrom(localIP, 40000), header.TCPFlagAck, nil, []byte("hi"))
-	if accepted = tun.InboundExit(&otherPeer, []*buf.Buffer{spoofed}); len(accepted) != 0 {
-		t.Fatal("expected spoofed TCP reply from wrong peer dropped")
 	}
 
 	// Outbound UDP allows inbound reply.
 	udpOut := buildIPv4UDP(netip.AddrPortFrom(localIP, 50000), netip.AddrPortFrom(peerIP, 53), []byte("query"))
-	if v := tun.Outbound(&peer, udpOut); v != wireguard.Send {
+	if v := tun.Outbound(&peer, udpOut, true); v != wireguard.Send {
 		t.Fatalf("expected UDP send, got %v", v)
 	}
 	udpOut.Release()
 
 	udpIn := buildIPv4UDP(netip.AddrPortFrom(peerIP, 53), netip.AddrPortFrom(localIP, 50000), []byte("resp"))
-	accepted = tun.Inbound(&peer, []*buf.Buffer{udpIn})
-	if len(accepted) != 1 {
+	if !accepts(tun, &peer, udpIn) {
 		t.Fatal("expected UDP reply allowed by conntrack")
 	}
-	buf.ReleaseMulti(accepted)
 
 	// Outbound ICMPv4 & ICMPv6 Echo Request allow matching Echo Reply.
 	icmpOut := buildIPv4ICMP(localIP, peerIP, header.ICMPv4Echo, 0x1234)
-	if v := tun.Outbound(&peer, icmpOut); v != wireguard.Send {
+	if v := tun.Outbound(&peer, icmpOut, true); v != wireguard.Send {
 		t.Fatalf("expected ICMPv4 send, got %v", v)
 	}
 	icmpOut.Release()
 
 	icmpWrongID := buildIPv4ICMP(peerIP, localIP, header.ICMPv4EchoReply, 0x9999)
-	if accepted = tun.Inbound(&peer, []*buf.Buffer{icmpWrongID}); len(accepted) != 0 {
+	if accepts(tun, &peer, icmpWrongID) {
 		t.Fatal("expected ICMPv4 Echo Reply with wrong ident dropped")
 	}
 
 	icmpIn := buildIPv4ICMP(peerIP, localIP, header.ICMPv4EchoReply, 0x1234)
-	accepted = tun.Inbound(&peer, []*buf.Buffer{icmpIn})
-	if len(accepted) != 1 {
+	if !accepts(tun, &peer, icmpIn) {
 		t.Fatal("expected ICMPv4 Echo Reply allowed by conntrack")
 	}
-	buf.ReleaseMulti(accepted)
 
 	icmp6Out := buildIPv6ICMP(localV6, peerV6, header.ICMPv6EchoRequest, 0xabcd)
-	if v := tun.Outbound(&peer, icmp6Out); v != wireguard.Send {
+	if v := tun.Outbound(&peer, icmp6Out, true); v != wireguard.Send {
 		t.Fatalf("expected ICMPv6 send, got %v", v)
 	}
 	icmp6Out.Release()
 
 	icmp6In := buildIPv6ICMP(peerV6, localV6, header.ICMPv6EchoReply, 0xabcd)
-	accepted = tun.Inbound(&peer, []*buf.Buffer{icmp6In})
-	if len(accepted) != 1 {
+	if !accepts(tun, &peer, icmp6In) {
 		t.Fatal("expected ICMPv6 Echo Reply allowed by conntrack")
 	}
-	buf.ReleaseMulti(accepted)
 
 	// Special ICMP error messages (e.g. DestUnreachable) pass through.
 	icmpErr := buildIPv4ICMP(peerIP, localIP, header.ICMPv4DstUnreachable, 0)
-	accepted = tun.Inbound(&peer, []*buf.Buffer{icmpErr})
-	if len(accepted) != 1 {
+	if !accepts(tun, &peer, icmpErr) {
 		t.Fatal("expected ICMPv4 Destination Unreachable allowed")
 	}
-	buf.ReleaseMulti(accepted)
 
 	// Verify per-peer byte and packet stats.
 	stats := peer.Stats(true)
@@ -331,7 +316,7 @@ func TestFragmentsAndOverlapPoisoning(t *testing.T) {
 
 	// Orphan trailing IPv4 fragment is dropped.
 	orphan := buildIPv4Fragment(peerIP, localIP, uint8(header.UDPProtocolNumber), 100, false, 16, []byte("trailing"))
-	if accepted := tun.Inbound(&peer, []*buf.Buffer{orphan}); len(accepted) != 0 {
+	if accepts(tun, &peer, orphan) {
 		t.Fatal("expected orphan fragment dropped")
 	}
 
@@ -340,47 +325,39 @@ func TestFragmentsAndOverlapPoisoning(t *testing.T) {
 	udp := header.UDP(firstPayload)
 	udp.Encode(&header.UDPFields{SrcPort: 40000, DstPort: 8080, Length: 32})
 	first := buildIPv4Fragment(peerIP, localIP, uint8(header.UDPProtocolNumber), 200, true, 0, firstPayload)
-	accepted := tun.Inbound(&peer, []*buf.Buffer{first})
-	if len(accepted) != 1 {
+	if !accepts(tun, &peer, first) {
 		t.Fatal("expected valid allowed first IPv4 fragment accepted")
 	}
-	buf.ReleaseMulti(accepted)
 
 	// Non-overlapping trailing fragment at offset 16 succeeds.
 	second := buildIPv4Fragment(peerIP, localIP, uint8(header.UDPProtocolNumber), 200, false, 16, []byte("second!!"))
-	accepted = tun.Inbound(&peer, []*buf.Buffer{second})
-	if len(accepted) != 1 {
+	if !accepts(tun, &peer, second) {
 		t.Fatal("expected non-overlapping trailing IPv4 fragment accepted")
 	}
-	buf.ReleaseMulti(accepted)
 
 	// Overlapping fragment at offset 8 (< 16) is dropped AND poisons the datagram.
 	overlap := buildIPv4Fragment(peerIP, localIP, uint8(header.UDPProtocolNumber), 200, false, 8, []byte("overlap!"))
-	if accepted = tun.Inbound(&peer, []*buf.Buffer{overlap}); len(accepted) != 0 {
+	if accepts(tun, &peer, overlap) {
 		t.Fatal("expected overlapping IPv4 fragment dropped")
 	}
 	afterPoison := buildIPv4Fragment(peerIP, localIP, uint8(header.UDPProtocolNumber), 200, false, 24, []byte("late!!!!"))
-	if accepted = tun.Inbound(&peer, []*buf.Buffer{afterPoison}); len(accepted) != 0 {
+	if accepts(tun, &peer, afterPoison) {
 		t.Fatal("expected fragment after overlap poison dropped")
 	}
 
 	// IPv6 fragment offset unit conversion (8-byte octets -> bytes): first fragment 16 bytes, trailing at 16 bytes passes, at 8 bytes poisons.
 	v6First := buildIPv6Fragment(peerV6, localV6, uint8(header.UDPProtocolNumber), 300, true, 0, firstPayload)
-	accepted = tun.Inbound(&peer, []*buf.Buffer{v6First})
-	if len(accepted) != 1 {
+	if !accepts(tun, &peer, v6First) {
 		t.Fatal("expected valid allowed first IPv6 fragment accepted")
 	}
-	buf.ReleaseMulti(accepted)
 
 	v6Second := buildIPv6Fragment(peerV6, localV6, uint8(header.UDPProtocolNumber), 300, false, 16, []byte("v6second"))
-	accepted = tun.Inbound(&peer, []*buf.Buffer{v6Second})
-	if len(accepted) != 1 {
+	if !accepts(tun, &peer, v6Second) {
 		t.Fatal("expected non-overlapping IPv6 trailing fragment accepted")
 	}
-	buf.ReleaseMulti(accepted)
 
 	v6Overlap := buildIPv6Fragment(peerV6, localV6, uint8(header.UDPProtocolNumber), 300, false, 8, []byte("v6overlp"))
-	if accepted = tun.Inbound(&peer, []*buf.Buffer{v6Overlap}); len(accepted) != 0 {
+	if accepts(tun, &peer, v6Overlap) {
 		t.Fatal("expected overlapping IPv6 fragment dropped")
 	}
 }
@@ -400,7 +377,7 @@ func TestMSSClamp(t *testing.T) {
 
 	mssOpt := []byte{header.TCPOptionMSS, header.TCPOptionMSSLength, 0x05, 0xb4}
 	syn := buildIPv4TCP(netip.AddrPortFrom(localIP, 51000), netip.AddrPortFrom(peerIP, 443), header.TCPFlagSyn, mssOpt, nil)
-	if v := tun.Outbound(&peer, syn); v != wireguard.Send {
+	if v := tun.Outbound(&peer, syn, true); v != wireguard.Send {
 		t.Fatalf("expected wireguard.Send, got %v", v)
 	}
 	ip := header.IPv4(syn.Bytes())
@@ -450,14 +427,12 @@ func TestRoutedACL(t *testing.T) {
 
 	// Routed traffic to 10.50.0.10:80 allowed by RouteFirewallRules; port 22 denied.
 	routedAllow := buildIPv4TCP(netip.AddrPortFrom(peerIP, 50000), netip.AddrPortFrom(routedDst, 80), header.TCPFlagSyn, nil, nil)
-	accepted := tun.Inbound(&peer, []*buf.Buffer{routedAllow})
-	if len(accepted) != 1 {
+	if !accepts(tun, &peer, routedAllow) {
 		t.Fatal("expected routed TCP/80 allowed")
 	}
-	buf.ReleaseMulti(accepted)
 
 	routedDeny := buildIPv4TCP(netip.AddrPortFrom(peerIP, 50001), netip.AddrPortFrom(routedDst, 22), header.TCPFlagSyn, nil, nil)
-	if accepted = tun.Inbound(&peer, []*buf.Buffer{routedDeny}); len(accepted) != 0 {
+	if accepts(tun, &peer, routedDeny) {
 		t.Fatal("expected routed TCP/22 denied")
 	}
 }

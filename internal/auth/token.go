@@ -5,20 +5,36 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
-	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
+type tokenResponse struct {
+	AccessToken string `json:"access_token"`
+	IDToken     string `json:"id_token"`
+}
+
 type TokenInfo struct {
-	AccessToken  string
-	RefreshToken string
-	IDToken      string
-	TokenType    string
-	ExpiresIn    time.Duration
-	UseIDToken   bool
-	Email        string
-	EmailClaim   string
+	AccessToken string
+	IDToken     string
+	UseIDToken  bool
+	Email       string
+	EmailClaim  string
+}
+
+func (r tokenResponse) validate(audience string, useIDToken bool) (TokenInfo, error) {
+	info := TokenInfo{AccessToken: r.AccessToken, IDToken: r.IDToken, UseIDToken: useIDToken}
+	if err := ValidateTokenAudience(info.Token(), audience); err != nil {
+		return TokenInfo{}, err
+	}
+	if r.IDToken != "" {
+		email, fromEmail, _ := ParseEmailFromIDToken(r.IDToken)
+		info.Email = email
+		if fromEmail {
+			info.EmailClaim = email
+		}
+	}
+	return info, nil
 }
 
 func (t TokenInfo) Token() string {

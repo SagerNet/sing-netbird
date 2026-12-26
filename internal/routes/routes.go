@@ -106,7 +106,10 @@ type Manager struct {
 	now        func() time.Time
 	peerStates map[key.Public]PeerState
 	haStates   map[string]*haGroupState
-	dynamic    *dynamicStore
+
+	routed       learnedPrefixes
+	latestRouted learnedPrefixes
+	served       learnedPrefixes
 }
 
 func NewManager(options Options) *Manager {
@@ -126,10 +129,12 @@ func NewManager(options Options) *Manager {
 			minLatencyDwell:    cmp.Or(options.MinLatencyDwell, DefaultMinLatencyDwell),
 			unmeasuredHold:     cmp.Or(options.UnmeasuredHold, DefaultUnmeasuredHold),
 		},
-		now:        now,
-		peerStates: make(map[key.Public]PeerState),
-		haStates:   make(map[string]*haGroupState),
-		dynamic:    newDynamicStore(),
+		now:          now,
+		peerStates:   make(map[key.Public]PeerState),
+		haStates:     make(map[string]*haGroupState),
+		routed:       make(learnedPrefixes),
+		latestRouted: make(learnedPrefixes),
+		served:       make(learnedPrefixes),
 	}
 }
 
@@ -162,9 +167,46 @@ func (m *Manager) ClearPeers() {
 }
 
 func (m *Manager) UpdateDomainPrefixes(domain string, prefixes []netip.Prefix) bool {
+	domain, prefixes = normalizeDomain(domain), routablePrefixes(prefixes)
+	if domain == "" || len(prefixes) == 0 {
+		return false
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
-	return m.dynamic.update(domain, prefixes)
+	latestChanged := m.latestRouted.set(domain, mergeFamilyPrefixes(m.latestRouted[domain], prefixes))
+	return m.routed.add(domain, prefixes) || latestChanged
+}
+
+func (m *Manager) AddServedPrefixes(domain string, prefixes []netip.Prefix) bool {
+	domain, prefixes = normalizeDomain(domain), routablePrefixes(prefixes)
+	if domain == "" || len(prefixes) == 0 {
+		return false
+	}
+	m.access.Lock()
+	defer m.access.Unlock()
+	return m.served.add(domain, prefixes)
+}
+
+func (m *Manager) ServedPrefixes() map[string][]netip.Prefix {
+	m.access.Lock()
+	defer m.access.Unlock()
+	return maps.Clone(m.served)
+}
+
+func (m *Manager) RetainDomains(plan *Plan) {
+	m.access.Lock()
+	defer m.access.Unlock()
+	m.routed.retain(plan.DynamicDomains)
+	m.latestRouted.retain(plan.DynamicDomains)
+	m.served.retain(plan.ServerDomains)
+}
+
+func (m *Manager) ClearDomains() {
+	m.access.Lock()
+	defer m.access.Unlock()
+	clear(m.routed)
+	clear(m.latestRouted)
+	clear(m.served)
 }
 
 func (m *Manager) PickBestRoute(candidates []*control.Route) *control.Route {
@@ -316,9 +358,12 @@ func (m *Manager) Compile(network *control.NetworkMap, selection Selection) (*Pl
 				if pattern == "" {
 					continue
 				}
-				prefixes := m.dynamic.prefixesFor(pattern, wildcard, selected.KeepRoute)
+				learned := m.latestRouted
+				if selected.KeepRoute {
+					learned = m.routed
+				}
 				var usable []netip.Prefix
-				for _, prefix := range prefixes {
+				for _, prefix := range learned.match(pattern, wildcard) {
 					if prefix.Addr().Is6() && !allowIPv6 {
 						continue
 					}
@@ -349,7 +394,6 @@ func (m *Manager) Compile(network *control.NetworkMap, selection Selection) (*Pl
 		}
 		addPrefix(prefix)
 	}
-	m.dynamic.prune(plan.DynamicDomains)
 
 	for _, prefix := range blocked {
 		plan.RoutingTable.Insert(prefix, key.Public{})

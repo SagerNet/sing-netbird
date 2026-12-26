@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	"github.com/sagernet/sing-netbird/control"
 	"github.com/sagernet/sing-netbird/internal/management"
 	pb "github.com/sagernet/sing-netbird/internal/proto/management"
+	"github.com/sagernet/sing-netbird/internal/underlaytest"
 	"github.com/sagernet/sing-netbird/key"
 	N "github.com/sagernet/sing/common/network"
 
@@ -42,6 +44,7 @@ type fakeManagementServer struct {
 
 	registered      map[key.Public]bool
 	ssoExpired      map[key.Public]bool
+	rejectedToken   string
 	lastLoginReq    *pb.LoginRequest
 	lastSyncReq     *pb.SyncRequest
 	lastSyncMetaReq *pb.SyncMetaRequest
@@ -140,6 +143,10 @@ func (s *fakeManagementServer) Login(_ context.Context, msg *pb.EncryptedMessage
 	if !alreadyRegistered && req.GetSetupKey() == "" && req.GetJwtToken() == "" {
 		s.mu.Unlock()
 		return nil, status.Error(codes.PermissionDenied, "peer is not registered")
+	}
+	if s.rejectedToken != "" && req.GetJwtToken() == s.rejectedToken {
+		s.mu.Unlock()
+		return nil, status.Error(codes.PermissionDenied, "peer is already registered by a different User or a Setup Key")
 	}
 	s.registered[peerPub] = true
 	delete(s.ssoExpired, peerPub)
@@ -574,8 +581,8 @@ func TestClientSyncAndConversion(t *testing.T) {
 	if first.Self.Address != netip.MustParsePrefix("100.64.0.10/16") || first.Self.AddressV6 != v6Overlay {
 		t.Fatalf("unexpected Self addresses: v4=%v v6=%v", first.Self.Address, first.Self.AddressV6)
 	}
-	if first.Self.MTU != 1420 || first.Self.PQMode != control.PQModeStrict {
-		t.Fatalf("unexpected Self MTU/PQ: %+v", first.Self)
+	if first.Self.PQMode != control.PQModeStrict {
+		t.Fatalf("unexpected Self PQ: %+v", first.Self)
 	}
 	if first.Self.AlignedHeartbeat == nil || !first.Self.AlignedHeartbeat.Enabled || first.Self.AlignedHeartbeat.Period != 90*time.Second {
 		t.Fatalf("unexpected Self AlignedHeartbeat: %+v", first.Self.AlignedHeartbeat)
@@ -625,6 +632,7 @@ func TestSessionLifecycle(t *testing.T) {
 		SystemMeta:    control.SystemMeta{Hostname: "session-peer"},
 		Dialer:        N.SystemDialer,
 		TLSConfig:     tlsCfg,
+		Host:          underlaytest.System().Host,
 	})
 	if err != nil {
 		t.Fatalf("NewSession: %v", err)
@@ -632,7 +640,7 @@ func TestSessionLifecycle(t *testing.T) {
 	defer session.Close()
 
 	initialKey := session.Profile().PrivateKey()
-	session.Login()
+	session.Login(ctx)
 
 	var reg management.Registered
 	select {
@@ -667,7 +675,7 @@ func TestSessionLifecycle(t *testing.T) {
 		NetbirdConfig: &pb.NetbirdConfig{AuthToken: []byte("tok-v2")},
 	}
 
-	session.Watch()
+	session.Watch(ctx)
 
 	// Receive initial map.
 	ev := <-session.Events()
@@ -707,8 +715,18 @@ func TestSessionLifecycle(t *testing.T) {
 	}
 
 	// Logout clears registration and rotates profile key.
-	if loggedOut, err := session.Logout(ctx); err != nil || !loggedOut {
-		t.Fatalf("Logout: %v", err)
+	session.Logout(ctx)
+	for ev = range session.Events() {
+		session.Apply(ev)
+		if completed, ok := ev.(management.LogoutCompleted); ok {
+			if completed.Err != nil {
+				t.Fatalf("Logout: %v", completed.Err)
+			}
+			break
+		}
+	}
+	if err := session.Reset(); err != nil {
+		t.Fatalf("Reset: %v", err)
 	}
 	if session.Profile().PrivateKey() == initialKey {
 		t.Fatal("expected Logout to rotate profile private key")
@@ -728,16 +746,22 @@ func freeCallbackURL(t *testing.T) string {
 func TestSessionInteractiveSSO(t *testing.T) {
 	t.Parallel()
 
-	t.Run("PKCE login", func(t *testing.T) {
+	t.Run("PKCE reauthentication", func(t *testing.T) {
 		t.Parallel()
 		accessToken := makeJWT(t, map[string]any{"aud": "nb-pkce"})
+		rejectedToken := makeJWT(t, map[string]any{"aud": "nb-pkce", "sub": "another-user"})
 		idToken := makeJWT(t, map[string]any{"aud": "nb-pkce", "email": "user@example.com"})
+		otherIDToken := makeJWT(t, map[string]any{"aud": "nb-pkce", "email": "other@example.com"})
 
 		idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			token, identity := accessToken, idToken
+			if r.FormValue("code") == "other-account" {
+				token, identity = rejectedToken, otherIDToken
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token": accessToken,
-				"id_token":     idToken,
+				"access_token": token,
+				"id_token":     identity,
 				"token_type":   "Bearer",
 				"expires_in":   3600,
 			})
@@ -746,6 +770,7 @@ func TestSessionInteractiveSSO(t *testing.T) {
 
 		callbackURL := freeCallbackURL(t)
 		svc := newFakeManagementServer()
+		svc.rejectedToken = rejectedToken
 		svc.pkceFlow = &pb.PKCEAuthorizationFlow{
 			ProviderConfig: &pb.ProviderConfig{
 				ClientID:              "nb-pkce",
@@ -754,6 +779,7 @@ func TestSessionInteractiveSSO(t *testing.T) {
 				TokenEndpoint:         idp.URL + "/token",
 				Scope:                 "openid email",
 				RedirectURLs:          []string{callbackURL},
+				LoginFlag:             uint32(control.LoginFlagNone),
 			},
 		}
 		serverURL, _ := startDirectGRPCServer(t, svc, false)
@@ -766,34 +792,66 @@ func TestSessionInteractiveSSO(t *testing.T) {
 			SystemMeta:    control.SystemMeta{Hostname: "sso-peer"},
 			Dialer:        N.SystemDialer,
 			TLSConfig:     idp.Client().Transport.(*http.Transport).TLSClientConfig,
+			Host:          underlaytest.System().Host,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer session.Close()
 
-		session.Login()
+		if err := session.Profile().SetRegistered("user@example.com"); err != nil {
+			t.Fatal(err)
+		}
+		peer := session.Profile().PrivateKey().Public()
+		svc.registered[peer] = true
+		svc.ssoExpired[peer] = true
+		session.Login(ctx)
 
+		for _, attempt := range []struct {
+			code     string
+			prompt   string
+			previous string
+		}{
+			{"other-account", "", ""},
+			{"other-account", "login", ""},
+			{"ok-code", "", "peer is already registered by a different User or a Setup Key"},
+		} {
+			ev := <-session.Events()
+			loginReq, ok := ev.(management.LoginRequired)
+			if !ok || loginReq.Challenge.LocalURL == "" || loginReq.Challenge.DeviceCode != nil {
+				t.Fatalf("expected PKCE LoginRequired, got %#v", ev)
+			}
+			if loginReq.Challenge.Error != attempt.previous {
+				t.Fatalf("challenge error = %q, want %q", loginReq.Challenge.Error, attempt.previous)
+			}
+			parsed, err := url.Parse(loginReq.Challenge.LocalURL)
+			if err != nil {
+				t.Fatalf("parse authorization URL: %v", err)
+			}
+			if hint := parsed.Query().Get("login_hint"); hint != "user@example.com" {
+				t.Fatalf("login_hint = %q, want user@example.com", hint)
+			}
+			if prompt := parsed.Query().Get("prompt"); prompt != attempt.prompt {
+				t.Fatalf("prompt = %q, want %q", prompt, attempt.prompt)
+			}
+			response, err := http.Get(callbackURL + "?code=" + attempt.code + "&state=" + url.QueryEscape(parsed.Query().Get("state")))
+			if err != nil {
+				t.Fatalf("open callback URL: %v", err)
+			}
+			body, err := io.ReadAll(response.Body)
+			response.Body.Close()
+			if err != nil || response.StatusCode != http.StatusOK || string(body) != "Authorization received. You can close this page." {
+				t.Fatalf("callback response: %s %q, %v", response.Status, body, err)
+			}
+			if attempt.code == "other-account" && attempt.prompt == "" {
+				continue
+			}
+			ev = <-session.Events()
+			if _, ok := ev.(management.LoginAnswered); !ok {
+				t.Fatalf("expected LoginAnswered, got %#v", ev)
+			}
+		}
 		ev := <-session.Events()
-		loginReq, ok := ev.(management.LoginRequired)
-		if !ok || loginReq.Challenge.LocalURL == "" || loginReq.Challenge.DeviceCode != nil {
-			t.Fatalf("expected PKCE LoginRequired, got %#v", ev)
-		}
-		parsed, err := url.Parse(loginReq.Challenge.LocalURL)
-		if err != nil {
-			t.Fatalf("parse authorization URL: %v", err)
-		}
-		response, err := http.Get(callbackURL + "?code=ok-code&state=" + url.QueryEscape(parsed.Query().Get("state")))
-		if err != nil {
-			t.Fatalf("open callback URL: %v", err)
-		}
-		response.Body.Close()
-
-		ev = <-session.Events()
-		if _, ok := ev.(management.LoginAnswered); !ok {
-			t.Fatalf("expected LoginAnswered, got %#v", ev)
-		}
-		ev = <-session.Events()
 		reg, ok := ev.(management.Registered)
 		if !ok || reg.Email != "user@example.com" {
 			t.Fatalf("expected Registered with user@example.com, got %#v", ev)
@@ -804,82 +862,113 @@ func TestSessionInteractiveSSO(t *testing.T) {
 		}
 	})
 
-	t.Run("Device flow", func(t *testing.T) {
-		t.Parallel()
-		accessToken := makeJWT(t, map[string]any{"aud": "nb-dev"})
-		idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch r.URL.Path {
-			case "/device":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"device_code":               "dc-1",
-					"user_code":                 "WXYZ-9876",
-					"verification_uri":          "https://idp.example.com/device",
-					"verification_uri_complete": "https://idp.example.com/device?user_code=WXYZ-9876",
-					"expires_in":                10,
-					"interval":                  1,
-				})
-			case "/token":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"access_token": accessToken,
-					"token_type":   "Bearer",
-					"expires_in":   3600,
-				})
+	for _, withLocal := range []bool{false, true} {
+		name := "Device flow"
+		if withLocal {
+			name = "Device flow alongside PKCE"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			accessToken := makeJWT(t, map[string]any{"aud": "nb-dev"})
+			idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/device":
+					requests.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"device_code":               "dc-1",
+						"user_code":                 "WXYZ-9876",
+						"verification_uri":          "https://idp.example.com/device",
+						"verification_uri_complete": "https://idp.example.com/device?user_code=WXYZ-9876",
+						"expires_in":                10,
+						"interval":                  1,
+					})
+				case "/token":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"access_token": accessToken,
+						"token_type":   "Bearer",
+						"expires_in":   3600,
+					})
+				}
+			}))
+			defer idp.Close()
+
+			svc := newFakeManagementServer()
+			if withLocal {
+				svc.pkceFlow = &pb.PKCEAuthorizationFlow{
+					ProviderConfig: &pb.ProviderConfig{
+						ClientID:              "nb-dev",
+						Audience:              "nb-dev",
+						AuthorizationEndpoint: idp.URL + "/authorize",
+						TokenEndpoint:         idp.URL + "/token",
+						Scope:                 "openid",
+						RedirectURLs:          []string{freeCallbackURL(t)},
+					},
+				}
 			}
-		}))
-		defer idp.Close()
+			svc.deviceFlow = &pb.DeviceAuthorizationFlow{
+				ProviderConfig: &pb.ProviderConfig{
+					ClientID:           "nb-dev",
+					Audience:           "nb-dev",
+					DeviceAuthEndpoint: idp.URL + "/device",
+					TokenEndpoint:      idp.URL + "/token",
+					Scope:              "openid",
+				},
+			}
+			serverURL, _ := startDirectGRPCServer(t, svc, false)
 
-		svc := newFakeManagementServer()
-		svc.deviceFlow = &pb.DeviceAuthorizationFlow{
-			ProviderConfig: &pb.ProviderConfig{
-				ClientID:           "nb-dev",
-				Audience:           "nb-dev",
-				DeviceAuthEndpoint: idp.URL + "/device",
-				TokenEndpoint:      idp.URL + "/token",
-				Scope:              "openid",
-			},
-		}
-		serverURL, _ := startDirectGRPCServer(t, svc, false)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
+			session, err := management.NewSession(ctx, management.SessionOptions{
+				ManagementURL: serverURL,
+				SystemMeta:    control.SystemMeta{Hostname: "dev-peer"},
+				Dialer:        N.SystemDialer,
+				Host:          underlaytest.System().Host,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
 
-		session, err := management.NewSession(ctx, management.SessionOptions{
-			ManagementURL: serverURL,
-			SystemMeta:    control.SystemMeta{Hostname: "dev-peer"},
-			Dialer:        N.SystemDialer,
+			session.Login(ctx)
+
+			ev := <-session.Events()
+			loginReq, ok := ev.(management.LoginRequired)
+			if ok && withLocal && !loginReq.Challenge.SupportsDeviceCode {
+				ev = <-session.Events()
+				loginReq, ok = ev.(management.LoginRequired)
+			}
+			if !ok || (loginReq.Challenge.LocalURL != "") != withLocal || !loginReq.Challenge.SupportsDeviceCode || loginReq.Challenge.DeviceCode != nil || requests.Load() != 0 {
+				t.Fatalf("expected LoginRequired without a device code, got %#v", ev)
+			}
+			requested := make(chan error, 1)
+			go func() {
+				requested <- loginReq.Challenge.RequestDeviceCode(ctx)
+			}()
+			ev = <-session.Events()
+			updated, ok := ev.(management.LoginRequired)
+			if !ok || updated.Challenge.ID != loginReq.Challenge.ID || updated.Challenge.LocalURL != loginReq.Challenge.LocalURL || updated.Challenge.DeviceCode == nil {
+				t.Fatalf("expected a device code added to the same challenge, got %#v", ev)
+			}
+			if code := updated.Challenge.DeviceCode; code.UserCode != "WXYZ-9876" || !code.Deadline.After(time.Now()) {
+				t.Fatalf("expected LoginRequired with WXYZ-9876, got %#v", ev)
+			}
+			if err := <-requested; err != nil {
+				t.Fatal(err)
+			}
+			if err := updated.Challenge.RequestDeviceCode(ctx); err != nil || requests.Load() != 1 {
+				t.Fatalf("request active code: %v, issued %d codes", err, requests.Load())
+			}
+			ev = <-session.Events()
+			if _, ok := ev.(management.LoginAnswered); !ok {
+				t.Fatalf("expected LoginAnswered after device flow, got %#v", ev)
+			}
+			ev = <-session.Events()
+			if _, ok := ev.(management.Registered); !ok {
+				t.Fatalf("expected Registered after device flow, got %#v", ev)
+			}
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer session.Close()
-
-		session.Login()
-
-		ev := <-session.Events()
-		loginReq, ok := ev.(management.LoginRequired)
-		if !ok || loginReq.Challenge.LocalURL != "" || !loginReq.Challenge.SupportsDeviceCode || loginReq.Challenge.DeviceCode != nil {
-			t.Fatalf("expected LoginRequired without a device code, got %#v", ev)
-		}
-		requested := make(chan error, 1)
-		go func() {
-			requested <- loginReq.Challenge.RequestDeviceCode(ctx)
-		}()
-		ev = <-session.Events()
-		updated, ok := ev.(management.LoginRequired)
-		if !ok || updated.Challenge.ID != loginReq.Challenge.ID || updated.Challenge.DeviceCode == nil || updated.Challenge.DeviceCode.UserCode != "WXYZ-9876" {
-			t.Fatalf("expected LoginRequired with WXYZ-9876, got %#v", ev)
-		}
-		if err := <-requested; err != nil {
-			t.Fatal(err)
-		}
-		ev = <-session.Events()
-		if _, ok := ev.(management.LoginAnswered); !ok {
-			t.Fatalf("expected LoginAnswered after device flow, got %#v", ev)
-		}
-		ev = <-session.Events()
-		if _, ok := ev.(management.Registered); !ok {
-			t.Fatalf("expected Registered after device flow, got %#v", ev)
-		}
-	})
+	}
 }
