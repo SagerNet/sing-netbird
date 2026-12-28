@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-netbird/key"
 
 	"golang.org/x/crypto/nacl/box"
+	"golang.org/x/crypto/salsa20/salsa"
 )
 
 func TestKeyRoundTrip(t *testing.T) {
@@ -129,7 +130,9 @@ func TestBoxInteropAndLowOrderRejection(t *testing.T) {
 		"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
 	}
 
-	attacker := key.NewPrivate()
+	// The key everyone shares with a low-order peer.
+	var lowOrderShared [key.Size]byte
+	salsa.HSalsa20(&lowOrderShared, new([16]byte), new([32]byte), &salsa.Sigma)
 	cache := key.NewSharedCache(alice)
 	defer cache.Close()
 
@@ -152,7 +155,7 @@ func TestBoxInteropAndLowOrderRejection(t *testing.T) {
 
 			var forgedNonce [key.NonceSize]byte
 			rand.Read(forgedNonce[:])
-			forged := box.Seal(forgedNonce[:], plaintext, &forgedNonce, (*[32]byte)(&badPeer), (*[32]byte)(&attacker))
+			forged := box.SealAfterPrecomputation(forgedNonce[:], plaintext, &forgedNonce, &lowOrderShared)
 
 			if _, err = alice.Decrypt(badPeer, forged); !errors.Is(err, key.ErrLowOrderKey) {
 				t.Fatalf("expected ErrLowOrderKey from Decrypt, got %v", err)
