@@ -2,12 +2,13 @@ package key
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"sync"
 
 	E "github.com/sagernet/sing/common/exceptions"
 
+	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/nacl/box"
+	"golang.org/x/crypto/salsa20/salsa" //nolint:staticcheck
 )
 
 const (
@@ -22,23 +23,17 @@ var (
 	ErrDecryptFailed = E.New("decrypt message failed")
 )
 
-var lowOrderBoxKey = func() [Size]byte {
-	var shared, zeroPeer, anyPrivate [Size]byte
-	anyPrivate[0] = 1
-	box.Precompute(&shared, &zeroPeer, &anyPrivate)
-	return shared
-}()
-
 type Shared struct {
 	key [Size]byte
 }
 
 func (k Private) Shared(peer Public) (Shared, error) {
-	var shared Shared
-	box.Precompute(&shared.key, (*[Size]byte)(&peer), (*[Size]byte)(&k))
-	if subtle.ConstantTimeCompare(shared.key[:], lowOrderBoxKey[:]) == 1 {
+	secret, err := curve25519.X25519(k[:], peer[:])
+	if err != nil {
 		return Shared{}, E.Cause(ErrLowOrderKey, "derive shared key with ", peer)
 	}
+	var shared Shared
+	salsa.HSalsa20(&shared.key, &[16]byte{}, (*[Size]byte)(secret), &salsa.Sigma)
 	return shared, nil
 }
 

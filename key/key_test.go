@@ -2,7 +2,6 @@ package key_test
 
 import (
 	"bytes"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -129,7 +128,6 @@ func TestBoxInteropAndLowOrderRejection(t *testing.T) {
 		"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
 	}
 
-	attacker := key.NewPrivate()
 	cache := key.NewSharedCache(alice)
 	defer cache.Close()
 
@@ -149,18 +147,13 @@ func TestBoxInteropAndLowOrderRejection(t *testing.T) {
 			if _, err = alice.Encrypt(badPeer, plaintext); !errors.Is(err, key.ErrLowOrderKey) {
 				t.Fatalf("expected ErrLowOrderKey from Encrypt, got %v", err)
 			}
-
-			var forgedNonce [key.NonceSize]byte
-			rand.Read(forgedNonce[:])
-			forged := box.Seal(forgedNonce[:], plaintext, &forgedNonce, (*[32]byte)(&badPeer), (*[32]byte)(&attacker))
-
-			if _, err = alice.Decrypt(badPeer, forged); !errors.Is(err, key.ErrLowOrderKey) {
+			if _, err = alice.Decrypt(badPeer, ciphertext); !errors.Is(err, key.ErrLowOrderKey) {
 				t.Fatalf("expected ErrLowOrderKey from Decrypt, got %v", err)
 			}
 			if _, err = cache.Encrypt(badPeer, plaintext); !errors.Is(err, key.ErrLowOrderKey) {
 				t.Fatalf("expected ErrLowOrderKey from SharedCache.Encrypt, got %v", err)
 			}
-			if _, err = cache.Decrypt(badPeer, forged); !errors.Is(err, key.ErrLowOrderKey) {
+			if _, err = cache.Decrypt(badPeer, ciphertext); !errors.Is(err, key.ErrLowOrderKey) {
 				t.Fatalf("expected ErrLowOrderKey from SharedCache.Decrypt, got %v", err)
 			}
 		})
