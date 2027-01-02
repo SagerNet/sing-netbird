@@ -173,7 +173,7 @@ func (p *Peer) overlayV4() (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-func (p *Peer) SendInitiation(packet *buf.Buffer) error {
+func (p *Peer) SendInitiation(packet *buf.Buffer, _ bool) error {
 	p.access.Lock()
 	if !p.opened {
 		p.access.Unlock()
@@ -203,10 +203,10 @@ func (p *Peer) SendInitiation(packet *buf.Buffer) error {
 	}
 	p.access.Unlock()
 
-	return p.Send([]*buf.Buffer{packet})
+	return p.Send(nil, []*buf.Buffer{packet})
 }
 
-func (p *Peer) Send(packets []*buf.Buffer) error {
+func (p *Peer) Send(_ wireguard.Source, packets []*buf.Buffer) error {
 	if len(packets) == 0 {
 		return nil
 	}
@@ -252,9 +252,6 @@ func (p *Peer) Authenticated(remote wireguard.Source) {
 		if iceSession != nil {
 			iceSession.NotifyTraffic(s.endpoint)
 		}
-	}
-	if p.transport.options.OnAuthenticated != nil {
-		p.transport.options.OnAuthenticated(p.key)
 	}
 }
 

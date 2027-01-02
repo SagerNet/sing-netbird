@@ -48,8 +48,8 @@ github.com/sagernet/sing v0.9.7-0.20261228055619-d56611d3a94d h1:XEg9ingq8LVuwu2
 github.com/sagernet/sing v0.9.7-0.20261228055619-d56611d3a94d/go.mod h1:K3Owt3xPhHugvlnlPPxZJ/exXdaJfEPOTNorGk4AXjo=
 github.com/sagernet/sing-tun v0.9.7-0.20261228091243-a487cbded42e h1:2F2OWAqCNCxMMUjusontCRuNnvNz2cs1j9QEGpFRb0c=
 github.com/sagernet/sing-tun v0.9.7-0.20261228091243-a487cbded42e/go.mod h1:VSze3ZOi6uQ1Zd7VPGfqMM7d24KrmE/ilqS3I3ianQ8=
-github.com/sagernet/sing-wireguard v0.0.0-20261228091408-f65efc98dbd8 h1:Svw4gcrIOeuiNXsBxnYJKNX9G8n6BKvANrdII65XT1U=
-github.com/sagernet/sing-wireguard v0.0.0-20261228091408-f65efc98dbd8/go.mod h1:g/z+MvPyBRuM0mWYz5groVg/Ppup9RKtqVQel3eeDwE=
+github.com/sagernet/sing-wireguard v0.0.0-20270102075700-8827cb5ac17a h1:DxXVHG5h3v4qd4C3eTs4I5me+JPpmRbozBBt4ORbs+I=
+github.com/sagernet/sing-wireguard v0.0.0-20270102075700-8827cb5ac17a/go.mod h1:g/z+MvPyBRuM0mWYz5groVg/Ppup9RKtqVQel3eeDwE=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/vishvananda/netns v0.0.4 h1:Oeaw1EM2JMxD51g9uhtC0D7erkIjgmj8+JZc26m1YX8=

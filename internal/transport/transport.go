@@ -49,10 +49,9 @@ type Options struct {
 	ConnectTimeout      time.Duration
 	PQManager           *pqkem.Manager
 
-	OnPeerState     func(peer key.Public, state routes.PeerState)
-	OnPathStatus    func()
-	OnAuthenticated func(peer key.Public)
-	LastActivity    func(peer key.Public) time.Time
+	OnPeerState  func(peer key.Public, state routes.PeerState)
+	OnPathStatus func()
+	LastActivity func(peer key.Public) time.Time
 }
 
 type PeerConfig struct {

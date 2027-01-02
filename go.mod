@@ -10,7 +10,7 @@ require (
 	github.com/sagernet/quic-go v0.66.0-sing-box-mod.1.0.20261130042949-65dfae751cb1
 	github.com/sagernet/sing v0.9.7-0.20261228055619-d56611d3a94d
 	github.com/sagernet/sing-tun v0.9.7-0.20261228091243-a487cbded42e
-	github.com/sagernet/sing-wireguard v0.0.0-20261228091408-f65efc98dbd8
+	github.com/sagernet/sing-wireguard v0.0.0-20270102075700-8827cb5ac17a
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.63.0
